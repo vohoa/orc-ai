@@ -1,0 +1,139 @@
+"""
+OCR AI - Ollama API Client
+Wrapper for Ollama API with timeout handling for CPU mode
+"""
+import base64
+import httpx
+from typing import Optional, List, Dict, Any
+
+from app.config import settings
+
+
+class OllamaClient:
+    """Client for interacting with Ollama API"""
+    
+    # Headers to bypass ngrok free tier interstitial page
+    NGROK_HEADERS = {
+        "ngrok-skip-browser-warning": "true",
+        "User-Agent": "OCR-AI-Client/1.0"
+    }
+    
+    def __init__(self):
+        self.base_url = settings.ollama_host
+        self.timeout = settings.request_timeout
+    
+    async def check_health(self) -> bool:
+        """Check if Ollama is available"""
+        try:
+            async with httpx.AsyncClient(timeout=10, headers=self.NGROK_HEADERS) as client:
+                response = await client.get(f"{self.base_url}/api/tags")
+                return response.status_code == 200
+        except Exception:
+            return False
+    
+    async def list_models(self) -> List[Dict[str, Any]]:
+        """List all available models"""
+        try:
+            async with httpx.AsyncClient(timeout=10, headers=self.NGROK_HEADERS) as client:
+                response = await client.get(f"{self.base_url}/api/tags")
+                if response.status_code == 200:
+                    data = response.json()
+                    return data.get("models", [])
+        except Exception:
+            pass
+        return []
+    
+    async def check_model_exists(self, model_name: str) -> bool:
+        """Check if a specific model is installed"""
+        models = await self.list_models()
+        return any(m.get("name", "").startswith(model_name) for m in models)
+    
+    async def generate_with_image(
+        self, 
+        model: str, 
+        prompt: str, 
+        image_base64: str,
+        stream: bool = False
+    ) -> Optional[str]:
+        """
+        Generate response from model with image input
+        
+        Args:
+            model: Model name (e.g., 'qwen2.5-vl:3b')
+            prompt: Text prompt
+            image_base64: Base64 encoded image
+            stream: Whether to stream response
+            
+        Returns:
+            Generated text response or None on error
+        """
+        try:
+            async with httpx.AsyncClient(timeout=self.timeout, headers=self.NGROK_HEADERS) as client:
+                response = await client.post(
+                    f"{self.base_url}/api/generate",
+                    json={
+                        "model": model,
+                        "prompt": prompt,
+                        "images": [image_base64],
+                        "stream": stream,
+                    }
+                )
+                
+                if response.status_code == 200:
+                    data = response.json()
+                    return data.get("response", "")
+                    
+        except httpx.TimeoutException:
+            raise TimeoutError(f"Request timed out after {self.timeout}s (CPU mode is slower)")
+        except Exception as e:
+            raise RuntimeError(f"Ollama API error: {str(e)}")
+        
+        return None
+    
+    async def generate_text(
+        self, 
+        model: str, 
+        prompt: str,
+        stream: bool = False
+    ) -> Optional[str]:
+        """
+        Generate response from model with text-only input
+        
+        Args:
+            model: Model name
+            prompt: Text prompt
+            stream: Whether to stream response
+            
+        Returns:
+            Generated text response or None on error
+        """
+        try:
+            async with httpx.AsyncClient(timeout=self.timeout, headers=self.NGROK_HEADERS) as client:
+                response = await client.post(
+                    f"{self.base_url}/api/generate",
+                    json={
+                        "model": model,
+                        "prompt": prompt,
+                        "stream": stream,
+                    }
+                )
+                
+                if response.status_code == 200:
+                    data = response.json()
+                    return data.get("response", "")
+                else:
+                    # Log non-200 responses for debugging
+                    print(f"[OllamaClient] Non-200 response: {response.status_code}")
+                    print(f"[OllamaClient] Response body: {response.text[:500]}")
+                    return None
+                    
+        except httpx.TimeoutException:
+            raise TimeoutError(f"Request timed out after {self.timeout}s")
+        except Exception as e:
+            raise RuntimeError(f"Ollama API error: {str(e)}")
+        
+        return None
+
+
+# Singleton instance
+ollama_client = OllamaClient()

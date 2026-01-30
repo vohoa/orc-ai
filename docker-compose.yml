@@ -1,0 +1,25 @@
+# ============================================
+# OCR AI - Docker Compose (Remote Ollama Mode)
+# ============================================
+# Uses remote Ollama server configured via .env file
+# OLLAMA_HOST must be set in .env file
+
+services:
+  # App Service
+  app-service:
+    build: .
+    container_name: ocr-app
+    restart: always
+    ports:
+      - "8000:8000"
+    env_file:
+      - .env
+    environment:
+      - PYTHONUNBUFFERED=1
+    volumes:
+      - ./samples:/app/samples
+      - ./reports:/app/reports
+
+networks:
+  default:
+    name: ocr-network

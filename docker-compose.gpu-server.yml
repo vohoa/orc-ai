@@ -1,0 +1,28 @@
+# ===========================================
+# OCR AI - GPU Server Docker Compose
+# ===========================================
+# Deploy this on your GPU server
+# ===========================================
+
+services:
+  ollama:
+    image: ollama/ollama:latest
+    container_name: ollama-gpu
+    restart: always
+    ports:
+      - "11434:11434"
+    environment:
+      - OLLAMA_HOST=0.0.0.0:11434 # Allow external connections
+    volumes:
+      - ollama_data:/root/.ollama
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: all
+              capabilities: [ gpu ]
+
+volumes:
+  ollama_data:
+    driver: local
