@@ -113,7 +113,12 @@ class OllamaClient:
             Generated text response or None on error
         """
         try:
-            async with httpx.AsyncClient(timeout=self.timeout, headers=self.NGROK_HEADERS) as client:
+            # verify=False to handle ngrok SSL issues
+            async with httpx.AsyncClient(
+                timeout=self.timeout, 
+                headers=self.NGROK_HEADERS,
+                verify=False
+            ) as client:
                 response = await client.post(
                     f"{self.base_url}/api/generate",
                     json={
