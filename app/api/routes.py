@@ -61,19 +61,18 @@ async def process_with_model1(
     save: bool = True
 ):
     """
-    Process PDF using Model 1 (Qwen2.5-VL) and normalize result
+    Process PDF using Model 1 (Qwen2.5-VL) - Raw extraction only
     
-    Full pipeline:
+    Pipeline:
     1. Converts PDF pages to images
     2. Uses Qwen2.5-VL to extract structured JSON
-    3. Normalizes extracted data into clean format
     
     Args:
         file: PDF file to process
-        save: If True, save normalized result to file (default: True)
+        save: If True, save raw result to file (default: True)
     
     Returns:
-        Normalized data in clean format (supplier + items)
+        Raw extracted data from VLM
     """
     import os
     import json
@@ -82,9 +81,8 @@ async def process_with_model1(
     if not file.filename.lower().endswith('.pdf'):
         raise HTTPException(status_code=400, detail="Only PDF files are supported")
     
-    # Check if models are available
+    # Check if VLM model is available
     vlm_exists = await ollama_client.check_model_exists(settings.model_qwen)
-    text_exists = await ollama_client.check_model_exists(settings.model_text)
     
     if not vlm_exists:
         raise HTTPException(
@@ -92,64 +90,33 @@ async def process_with_model1(
             detail=f"Model {settings.model_qwen} not found. Run: ollama pull {settings.model_qwen}"
         )
     
-    if not text_exists:
-        raise HTTPException(
-            status_code=503, 
-            detail=f"Model {settings.model_text} not found. Run: ollama pull {settings.model_text}"
-        )
-    
     # Read PDF content
     pdf_bytes = await file.read()
     filename = file.filename
     base_name = filename.rsplit('.', 1)[0] if filename else "result"
     
-    # Step 1: Extract raw data with VLM
+    # Extract raw data with VLM
     result = await process_pdf_model1(pdf_bytes)
     result_dict = result.model_dump() if hasattr(result, 'model_dump') else result.dict()
     
-    # Check extraction status
-    if result_dict.get('status') != 'success':
-        return {
-            "success": False,
-            "error": result_dict.get('error', 'Extraction failed'),
-            "data": None,
-            "saved_file": None
-        }
-    
-    # Step 2: Normalize extracted data
-    normalized_result = await normalize_extracted_data(result_dict)
-    
-    # Prepare response
+    # Save raw result if requested
     saved_file = None
+    if save:
+        os.makedirs(settings.reports_dir, exist_ok=True)
+        timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+        output_path = os.path.join(settings.reports_dir, f"{base_name}_raw_{timestamp}.json")
+        
+        with open(output_path, 'w', encoding='utf-8') as f:
+            json.dump(result_dict, f, indent=2, ensure_ascii=False)
+        
+        saved_file = output_path
     
-    if normalized_result.get('success') and normalized_result.get('normalized'):
-        final_data = normalized_result['normalized']
-        
-        # Save if requested
-        if save:
-            os.makedirs(settings.reports_dir, exist_ok=True)
-            timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-            output_path = os.path.join(settings.reports_dir, f"{base_name}_{timestamp}.json")
-            
-            with open(output_path, 'w', encoding='utf-8') as f:
-                json.dump(final_data, f, indent=2, ensure_ascii=False)
-            
-            saved_file = output_path
-        
-        return {
-            "success": True,
-            "data": final_data,
-            "saved_file": saved_file,
-            "error": None
-        }
-    else:
-        # Normalization failed, return raw data as fallback
-        return {
-            "success": False,
-            "error": normalized_result.get('error', 'Normalization failed'),
-            "data": result_dict.get('data'),
-            "saved_file": None
-        }
+    return {
+        "success": result_dict.get('status') == 'success',
+        "data": result_dict.get('data'),
+        "saved_file": saved_file,
+        "error": result_dict.get('error')
+    }
 
 
 @router.post("/process/model2")
