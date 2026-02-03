@@ -16,6 +16,7 @@ services:
       - .env
     environment:
       - PYTHONUNBUFFERED=1
+      - OLLAMA_HOST=https://versicolor-torpidly-sonja.ngrok-free.dev
     volumes:
       - ./app:/app/app  # Mount app code for hot-reload
       - ./samples:/app/samples
