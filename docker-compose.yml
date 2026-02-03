@@ -17,6 +17,7 @@ services:
     environment:
       - PYTHONUNBUFFERED=1
     volumes:
+      - ./app:/app/app  # Mount app code for hot-reload
       - ./samples:/app/samples
       - ./reports:/app/reports
       - ./logs:/app/logs
