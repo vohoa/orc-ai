@@ -13,7 +13,7 @@ class Settings(BaseSettings):
     ollama_host: str = os.getenv("OLLAMA_HOST", "http://localhost:11434")
     
     # Model names
-    model_qwen: str = "minicpm-v:latest"  # VLM for OCR extraction
+    model_qwen: str = "glm-ocr"  # GLM-OCR optimized for table/OCR extraction
     model_deepseek_ocr: str = "minicpm-v"  # Alternative VLM
     model_text: str = "qwen2.5:3b"  # Text-only model for normalization
     

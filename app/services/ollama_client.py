@@ -49,41 +49,50 @@ class OllamaClient:
         return any(m.get("name", "").startswith(model_name) for m in models)
     
     async def generate_with_image(
-        self, 
-        model: str, 
-        prompt: str, 
+        self,
+        model: str,
+        prompt: str,
         image_base64: str,
-        stream: bool = False
+        stream: bool = False,
+        format: Optional[Dict[str, Any]] = None
     ) -> Optional[str]:
         """
         Generate response from model with image input
-        
+
         Args:
-            model: Model name (e.g., 'qwen2.5-vl:3b')
+            model: Model name (e.g., 'glm-ocr')
             prompt: Text prompt
             image_base64: Base64 encoded image
             stream: Whether to stream response
-            
+            format: JSON Schema for structured outputs (Ollama structured outputs)
+
         Returns:
             Generated text response or None on error
         """
         try:
+            # Build request payload
+            payload = {
+                "model": model,
+                "prompt": prompt,
+                "images": [image_base64],
+                "stream": stream,
+            }
+
+            # Add format for structured outputs if provided
+            if format is not None:
+                payload["format"] = format
+
             # verify=False to handle ngrok SSL issues
             async with httpx.AsyncClient(
-                timeout=self.timeout, 
+                timeout=self.timeout,
                 headers=self.NGROK_HEADERS,
                 verify=False
             ) as client:
                 response = await client.post(
                     f"{self.base_url}/api/generate",
-                    json={
-                        "model": model,
-                        "prompt": prompt,
-                        "images": [image_base64],
-                        "stream": stream,
-                    }
+                    json=payload
                 )
-                
+
                 if response.status_code == 200:
                     data = response.json()
                     return data.get("response", "")
