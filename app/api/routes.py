@@ -9,7 +9,6 @@ from app.config import settings
 from app.services.ollama_client import ollama_client
 from app.services.model1_service import process_pdf_model1
 from app.services.model2_service import process_pdf_model2
-from app.services.hybrid_service import process_pdf_hybrid
 from app.services.comparison_service import generate_comparison_report
 from app.services.report_service import save_report, save_markdown_report, save_processing_report
 from app.services.normalize_service import normalize_extracted_data, normalize_from_file
@@ -119,63 +118,6 @@ async def process_with_model1(
         "error": result_dict.get('error')
     }
 
-
-@router.post("/process/hybrid")
-async def process_with_hybrid(
-    file: UploadFile = File(...),
-    save: bool = True
-):
-    """
-    Process PDF using Hybrid approach (RECOMMENDED)
-    
-    Pipeline:
-    1. Try PDF text extraction first (fast, no GPU needed)
-    2. If text found, use text LLM to structure it
-    3. If no text (scanned PDF), fallback to VLM
-    
-    Args:
-        file: PDF file to process
-        save: If True, save result to file (default: True)
-    
-    Returns:
-        Extracted data with extraction_method indicator
-    """
-    import os
-    import json
-    from datetime import datetime
-    
-    if not file.filename.lower().endswith('.pdf'):
-        raise HTTPException(status_code=400, detail="Only PDF files are supported")
-    
-    # Read PDF content
-    pdf_bytes = await file.read()
-    filename = file.filename
-    base_name = filename.rsplit('.', 1)[0] if filename else "result"
-    
-    # Process with hybrid approach
-    result = await process_pdf_hybrid(pdf_bytes)
-    result_dict = result.model_dump() if hasattr(result, 'model_dump') else result.dict()
-    
-    # Save result if requested
-    saved_file = None
-    if save:
-        os.makedirs(settings.reports_dir, exist_ok=True)
-        timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-        method = result_dict.get('data', {}).get('extraction_method', 'hybrid')
-        output_path = os.path.join(settings.reports_dir, f"{base_name}_{method}_{timestamp}.json")
-        
-        with open(output_path, 'w', encoding='utf-8') as f:
-            json.dump(result_dict, f, indent=2, ensure_ascii=False)
-        
-        saved_file = output_path
-    
-    return {
-        "success": result_dict.get('status') == 'success',
-        "data": result_dict.get('data'),
-        "extraction_method": result_dict.get('data', {}).get('extraction_method'),
-        "saved_file": saved_file,
-        "error": result_dict.get('error')
-    }
 
 @router.post("/process/model2")
 async def process_with_model2(

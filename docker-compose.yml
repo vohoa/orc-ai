@@ -19,6 +19,7 @@ services:
     volumes:
       - ./samples:/app/samples
       - ./reports:/app/reports
+      - ./logs:/app/logs
 
 networks:
   default:

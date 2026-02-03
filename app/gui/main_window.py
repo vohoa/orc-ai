@@ -36,7 +36,6 @@ class ProcessingWorker(QThread):
             import asyncio
             from app.services.model1_service import process_pdf_model1
             from app.services.model2_service import process_pdf_model2
-            from app.services.hybrid_service import process_pdf_hybrid
             
             self.progress.emit(10, "PDFファイルを読み込んでいます...")
             
@@ -52,12 +51,10 @@ class ProcessingWorker(QThread):
             
             try:
                 # Select processing function based on model type
-                if self.model_type == "Model 1 (Hybrid Qwen)":
+                if self.model_type == "Model 1 (VLM Qwen)":
                     result = loop.run_until_complete(process_pdf_model1(pdf_bytes))
-                elif self.model_type == "Model 2 (Hybrid DeepSeek+Qwen)":
+                else:  # Model 2
                     result = loop.run_until_complete(process_pdf_model2(pdf_bytes))
-                else:  # Hybrid
-                    result = loop.run_until_complete(process_pdf_hybrid(pdf_bytes))
             finally:
                 loop.close()
             
@@ -169,9 +166,8 @@ class MainWindow(QMainWindow):
         
         self.model_combo = QComboBox()
         self.model_combo.addItems([
-            "ハイブリッド (推奨)",
-            "モデル1 (Hybrid Qwen)",
-            "モデル2 (Hybrid DeepSeek+Qwen)"
+            "Model 1 (VLM Qwen)",
+            "Model 2 (DeepSeek+Qwen)"
         ])
         self.model_combo.setStyleSheet("""
             QComboBox {
