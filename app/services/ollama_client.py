@@ -3,10 +3,20 @@ OCR AI - Ollama API Client
 Wrapper for Ollama API with timeout handling for CPU mode
 """
 import base64
+import ssl
 import httpx
 from typing import Optional, List, Dict, Any
 
 from app.config import settings
+
+
+# Create a permissive SSL context for ngrok connections
+def create_ssl_context():
+    """Create SSL context that handles ngrok's SSL issues"""
+    ctx = ssl.create_default_context()
+    ctx.check_hostname = False
+    ctx.verify_mode = ssl.CERT_NONE
+    return ctx
 
 
 class OllamaClient:
@@ -25,16 +35,24 @@ class OllamaClient:
     async def check_health(self) -> bool:
         """Check if Ollama is available"""
         try:
-            async with httpx.AsyncClient(timeout=10, headers=self.NGROK_HEADERS) as client:
+            async with httpx.AsyncClient(
+                timeout=10,
+                headers=self.NGROK_HEADERS,
+                verify=create_ssl_context()
+            ) as client:
                 response = await client.get(f"{self.base_url}/api/tags")
                 return response.status_code == 200
         except Exception:
             return False
-    
+
     async def list_models(self) -> List[Dict[str, Any]]:
         """List all available models"""
         try:
-            async with httpx.AsyncClient(timeout=10, headers=self.NGROK_HEADERS) as client:
+            async with httpx.AsyncClient(
+                timeout=10,
+                headers=self.NGROK_HEADERS,
+                verify=create_ssl_context()
+            ) as client:
                 response = await client.get(f"{self.base_url}/api/tags")
                 if response.status_code == 200:
                     data = response.json()
@@ -82,11 +100,11 @@ class OllamaClient:
             if format is not None:
                 payload["format"] = format
 
-            # verify=False to handle ngrok SSL issues
+            # Use SSL context to handle ngrok SSL issues
             async with httpx.AsyncClient(
                 timeout=self.timeout,
                 headers=self.NGROK_HEADERS,
-                verify=False
+                verify=create_ssl_context()
             ) as client:
                 response = await client.post(
                     f"{self.base_url}/api/generate",
@@ -96,14 +114,14 @@ class OllamaClient:
                 if response.status_code == 200:
                     data = response.json()
                     return data.get("response", "")
-                    
+
         except httpx.TimeoutException:
             raise TimeoutError(f"Request timed out after {self.timeout}s (CPU mode is slower)")
         except Exception as e:
             raise RuntimeError(f"Ollama API error: {str(e)}")
-        
+
         return None
-    
+
     async def generate_text(
         self,
         model: str,
@@ -135,11 +153,11 @@ class OllamaClient:
             if format is not None:
                 payload["format"] = format
 
-            # verify=False to handle ngrok SSL issues
+            # Use SSL context to handle ngrok SSL issues
             async with httpx.AsyncClient(
                 timeout=self.timeout,
                 headers=self.NGROK_HEADERS,
-                verify=False
+                verify=create_ssl_context()
             ) as client:
                 response = await client.post(
                     f"{self.base_url}/api/generate",
