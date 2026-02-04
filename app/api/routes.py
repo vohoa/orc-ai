@@ -10,12 +10,14 @@ from app.services.ollama_client import ollama_client
 from app.services.model1_service import process_pdf_model1
 from app.services.model2_service import process_pdf_model2
 from app.services.hybrid_service import process_pdf_hybrid
+from app.services.ocr_markdown_service import process_pdf_to_markdown
+from app.services.vlm_json_service import process_pdf_to_json
 from app.services.comparison_service import generate_comparison_report
 from app.services.report_service import save_report, save_markdown_report, save_processing_report
 from app.services.normalize_service import normalize_extracted_data, normalize_from_file
 from app.api.schemas import (
-    HealthResponse, 
-    ModelStatusResponse, 
+    HealthResponse,
+    ModelStatusResponse,
     ProcessingResponse,
     ComparisonResult,
     ProcessingStatus
@@ -425,7 +427,6 @@ async def process_ocr_to_markdown(
     """
     import os
     from datetime import datetime
-    from app.utils.pdf_handler import pdf_to_images
 
     if not file.filename.lower().endswith('.pdf'):
         raise HTTPException(status_code=400, detail="Only PDF files are supported")
@@ -443,49 +444,11 @@ async def process_ocr_to_markdown(
     filename = file.filename
     base_name = filename.rsplit('.', 1)[0] if filename else "result"
 
-    # Convert PDF to images
-    images = pdf_to_images(pdf_bytes)
+    # Process with service
+    result = await process_pdf_to_markdown(pdf_bytes, settings.model_deepseek_ocr)
 
-    if not images:
-        raise HTTPException(status_code=400, detail="No pages found in PDF")
-
-    # Process each page
-    pages_markdown = []
-    all_markdown = ""
-
-    for i, (img_bytes, img_base64) in enumerate(images):
-        page_num = i + 1
-        print(f"[OCR-Markdown] Processing page {page_num}/{len(images)}...")
-
-        try:
-            response = await ollama_client.generate_with_image(
-                model=settings.model_deepseek_ocr,
-                prompt="Convert this document image to markdown format. Preserve all text, tables, and structure.",
-                image_base64=img_base64
-            )
-
-            if response:
-                pages_markdown.append({
-                    "page": page_num,
-                    "markdown": response
-                })
-                all_markdown += f"\n\n<!-- Page {page_num} -->\n\n{response}"
-                print(f"[OCR-Markdown] Page {page_num} completed")
-            else:
-                pages_markdown.append({
-                    "page": page_num,
-                    "markdown": None,
-                    "error": "No response from model"
-                })
-                print(f"[OCR-Markdown] Page {page_num} failed: No response")
-
-        except Exception as e:
-            pages_markdown.append({
-                "page": page_num,
-                "markdown": None,
-                "error": str(e)
-            })
-            print(f"[OCR-Markdown] Page {page_num} failed: {str(e)}")
+    if not result["success"]:
+        raise HTTPException(status_code=400, detail=result.get("error", "Processing failed"))
 
     # Save result if requested
     saved_file = None
@@ -498,15 +461,15 @@ async def process_ocr_to_markdown(
             f.write(f"# OCR Result: {filename}\n")
             f.write(f"Generated: {datetime.now().isoformat()}\n")
             f.write(f"Model: {settings.model_deepseek_ocr}\n")
-            f.write(f"Total pages: {len(images)}\n")
-            f.write(all_markdown)
+            f.write(f"Total pages: {result['total_pages']}\n")
+            f.write(result["all_markdown"])
 
         saved_file = output_path
 
     return {
         "success": True,
-        "total_pages": len(images),
-        "pages": pages_markdown,
+        "total_pages": result["total_pages"],
+        "pages": result["pages"],
         "saved_file": saved_file
     }
 
@@ -533,7 +496,6 @@ async def process_qwen_to_markdown(
     """
     import os
     from datetime import datetime
-    from app.utils.pdf_handler import pdf_to_images
 
     if not file.filename.lower().endswith('.pdf'):
         raise HTTPException(status_code=400, detail="Only PDF files are supported")
@@ -551,49 +513,11 @@ async def process_qwen_to_markdown(
     filename = file.filename
     base_name = filename.rsplit('.', 1)[0] if filename else "result"
 
-    # Convert PDF to images
-    images = pdf_to_images(pdf_bytes)
+    # Process with service
+    result = await process_pdf_to_markdown(pdf_bytes, settings.model_qwen)
 
-    if not images:
-        raise HTTPException(status_code=400, detail="No pages found in PDF")
-
-    # Process each page
-    pages_markdown = []
-    all_markdown = ""
-
-    for i, (img_bytes, img_base64) in enumerate(images):
-        page_num = i + 1
-        print(f"[Qwen-Markdown] Processing page {page_num}/{len(images)}...")
-
-        try:
-            response = await ollama_client.generate_with_image(
-                model=settings.model_qwen,
-                prompt="Convert this document image to markdown format. Preserve all text, tables, and structure exactly as shown. Output markdown only.",
-                image_base64=img_base64
-            )
-
-            if response:
-                pages_markdown.append({
-                    "page": page_num,
-                    "markdown": response
-                })
-                all_markdown += f"\n\n<!-- Page {page_num} -->\n\n{response}"
-                print(f"[Qwen-Markdown] Page {page_num} completed")
-            else:
-                pages_markdown.append({
-                    "page": page_num,
-                    "markdown": None,
-                    "error": "No response from model"
-                })
-                print(f"[Qwen-Markdown] Page {page_num} failed: No response")
-
-        except Exception as e:
-            pages_markdown.append({
-                "page": page_num,
-                "markdown": None,
-                "error": str(e)
-            })
-            print(f"[Qwen-Markdown] Page {page_num} failed: {str(e)}")
+    if not result["success"]:
+        raise HTTPException(status_code=400, detail=result.get("error", "Processing failed"))
 
     # Save result if requested
     saved_file = None
@@ -606,15 +530,79 @@ async def process_qwen_to_markdown(
             f.write(f"# OCR Result: {filename}\n")
             f.write(f"Generated: {datetime.now().isoformat()}\n")
             f.write(f"Model: {settings.model_qwen}\n")
-            f.write(f"Total pages: {len(images)}\n")
-            f.write(all_markdown)
+            f.write(f"Total pages: {result['total_pages']}\n")
+            f.write(result["all_markdown"])
 
         saved_file = output_path
 
     return {
         "success": True,
-        "total_pages": len(images),
-        "pages": pages_markdown,
+        "total_pages": result["total_pages"],
+        "pages": result["pages"],
+        "saved_file": saved_file
+    }
+
+
+@router.post("/process/qwen-json")
+async def process_qwen_to_json(
+    file: UploadFile = File(...),
+    save: bool = True
+):
+    """
+    Process PDF pages to structured JSON using Qwen3-VL model.
+
+    Pipeline:
+    1. Convert each PDF page to image
+    2. Send image to qwen3-vl:latest model with JSON extraction prompt
+    3. Merge results from all pages into unified JSON
+
+    Args:
+        file: PDF file to process
+        save: If True, save JSON result to file (default: True)
+
+    Returns:
+        Structured JSON with supplier and items
+    """
+    import os
+    import json
+    from datetime import datetime
+
+    if not file.filename.lower().endswith('.pdf'):
+        raise HTTPException(status_code=400, detail="Only PDF files are supported")
+
+    # Check if model is available
+    model_exists = await ollama_client.check_model_exists(settings.model_qwen)
+    if not model_exists:
+        raise HTTPException(
+            status_code=503,
+            detail=f"Model {settings.model_qwen} not found. Run: ollama pull {settings.model_qwen}"
+        )
+
+    # Read PDF content
+    pdf_bytes = await file.read()
+    filename = file.filename
+    base_name = filename.rsplit('.', 1)[0] if filename else "result"
+
+    # Process with service
+    result = await process_pdf_to_json(pdf_bytes, settings.model_qwen)
+
+    # Save result if requested
+    saved_file = None
+    if save:
+        os.makedirs(settings.reports_dir, exist_ok=True)
+        timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+        output_path = os.path.join(settings.reports_dir, f"{base_name}_qwen_json_{timestamp}.json")
+
+        with open(output_path, 'w', encoding='utf-8') as f:
+            json.dump(result["data"], f, indent=2, ensure_ascii=False)
+
+        saved_file = output_path
+
+    return {
+        "success": result["success"],
+        "data": result["data"],
+        "total_pages": result["total_pages"],
+        "errors": result.get("errors"),
         "saved_file": saved_file
     }
 
