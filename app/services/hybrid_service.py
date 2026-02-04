@@ -20,26 +20,31 @@ STRUCTURE_TEXT_PROMPT = """You are a data extraction system. Convert the followi
 RAW TEXT:
 {text}
 
-TASK: Extract fuel price data grouped by location (出荷地).
+TASK: Extract fuel price data from the document.
 
 OUTPUT FORMAT (JSON only, no explanation):
 {{
-  "document_info": {{"date": "...", "sender": "...", "recipient": "..."}},
-  "locations": [
+  "supplier": "supplier/sender company name",
+  "items": [
     {{
-      "location_name": "出荷地 name",
-      "products": [
-        {{"name": "product", "prices": {{"period1": price1, "period2": price2}}}}
-      ]
+      "location": "出荷地 name",
+      "product_name": "product name (ハイオク, レギュラー, 灯油, 軽油, etc.)",
+      "period_from": "YYYY-MM-DD",
+      "period_to": "YYYY-MM-DD",
+      "unit_price": 123.4
     }}
   ]
 }}
 
 RULES:
-- Extract ALL locations and products
-- Use null for missing values
+- Extract the supplier/sender name (会社名, 送信者) as "supplier"
+- Create ONE item for EACH unique combination of location + product + price period
+- "location": the 出荷地 or delivery location name
+- "product_name": fuel type (ハイオク, レギュラー, 灯油, 軽油, etc.)
+- "period_from" and "period_to": date range in YYYY-MM-DD format
+- "unit_price": numeric value only (not string), e.g. 145.1
 - Keep Japanese text exactly as shown
-- Return ONLY valid JSON
+- Return ONLY valid JSON, no explanation
 
 JSON output:"""
 
@@ -49,18 +54,26 @@ VLM_EXTRACTION_PROMPT = """Extract ALL data from this document image into JSON.
 
 OUTPUT FORMAT:
 {
-  "document_info": {"date": "...", "sender": "...", "recipient": "..."},
-  "locations": [
+  "supplier": "supplier/sender company name",
+  "items": [
     {
-      "location_name": "location name",
-      "products": [
-        {"name": "product", "prices": {"period1": price1}}
-      ]
+      "location": "出荷地 name",
+      "product_name": "product name (ハイオク, レギュラー, 灯油, 軽油, etc.)",
+      "period_from": "YYYY-MM-DD",
+      "period_to": "YYYY-MM-DD",
+      "unit_price": 123.4
     }
   ]
 }
 
-Extract ALL locations and products. Return JSON only:"""
+RULES:
+- Extract supplier/sender name as "supplier"
+- Create ONE item for EACH unique location + product + price period combination
+- "period_from" and "period_to": date range in YYYY-MM-DD format
+- "unit_price": numeric value only (not string)
+- Keep Japanese text exactly as shown
+
+Return JSON only:"""
 
 
 def extract_text_from_pdf(pdf_bytes: bytes) -> Dict[str, Any]:
@@ -107,7 +120,7 @@ def extract_text_from_pdf(pdf_bytes: bytes) -> Dict[str, Any]:
         }
 
 
-async def process_with_text_llm(text: str, page_num: int = 1) -> Dict[str, Any]:
+async def process_with_text_llm(text: str) -> Dict[str, Any]:
     """
     Process extracted text with text-only LLM
     """
@@ -122,8 +135,6 @@ async def process_with_text_llm(text: str, page_num: int = 1) -> Dict[str, Any]:
         if response:
             json_data = extract_json_from_response(response)
             if json_data:
-                json_data["page_number"] = page_num
-                json_data["extraction_method"] = "text_llm"
                 return {"success": True, "data": json_data}
 
         return {"success": False, "error": "No valid JSON in response"}
@@ -132,7 +143,7 @@ async def process_with_text_llm(text: str, page_num: int = 1) -> Dict[str, Any]:
         return {"success": False, "error": str(e)}
 
 
-async def process_with_vlm(img_base64: str, page_num: int) -> Dict[str, Any]:
+async def process_with_vlm(img_base64: str) -> Dict[str, Any]:
     """
     Process image with VLM (fallback method)
     """
@@ -146,8 +157,6 @@ async def process_with_vlm(img_base64: str, page_num: int) -> Dict[str, Any]:
         if response:
             json_data = extract_json_from_response(response)
             if json_data:
-                json_data["page_number"] = page_num
-                json_data["extraction_method"] = "vlm"
                 return {"success": True, "data": json_data}
 
         return {"success": False, "error": "No valid JSON from VLM"}
@@ -167,7 +176,7 @@ async def process_pdf_hybrid(pdf_bytes: bytes) -> ProcessingResponse:
         pdf_bytes: PDF file content
 
     Returns:
-        ProcessingResponse with extracted data
+        ProcessingResponse with extracted data as unified JSON
     """
     start_time = time.time()
 
@@ -176,17 +185,17 @@ async def process_pdf_hybrid(pdf_bytes: bytes) -> ProcessingResponse:
         print("[Hybrid] Step 1: Extracting text from PDF...")
         text_result = extract_text_from_pdf(pdf_bytes)
 
-        all_extracted_data = []
         extraction_method = "unknown"
+        merged_result = {"supplier": None, "items": []}
 
         if text_result["has_text"]:
             # Text found! Use text LLM (faster, no image needed)
             print(f"[Hybrid] Text found ({len(text_result['total_text'])} chars). Using text LLM...")
             extraction_method = "text_llm"
 
-            # Process each page's text
+            # Combine all pages text into one
+            all_text = ""
             for page_data in text_result["pages"]:
-                page_num = page_data["page_number"]
                 page_text = page_data["text"]
 
                 # Include table data as text
@@ -195,20 +204,17 @@ async def process_pdf_hybrid(pdf_bytes: bytes) -> ProcessingResponse:
                         table_text = "\n".join([" | ".join(str(cell) if cell else "" for cell in row) for row in table])
                         page_text += f"\n\nTABLE:\n{table_text}"
 
-                if page_text.strip():
-                    print(f"[Hybrid] Processing page {page_num} with text LLM...")
-                    result = await process_with_text_llm(page_text, page_num)
+                all_text += page_text + "\n\n"
 
-                    if result["success"]:
-                        all_extracted_data.append(result["data"])
-                        print(f"[Hybrid] Page {page_num} completed successfully")
-                    else:
-                        print(f"[Hybrid] Page {page_num} failed: {result.get('error')} - skipping")
-                        all_extracted_data.append({
-                            "page_number": page_num,
-                            "error": result.get("error"),
-                            "raw_text": page_text[:500]
-                        })
+            # Process all text at once
+            print("[Hybrid] Processing all pages text with LLM...")
+            result = await process_with_text_llm(all_text.strip())
+
+            if result["success"]:
+                merged_result = result["data"]
+                print("[Hybrid] Text extraction completed successfully")
+            else:
+                print(f"[Hybrid] Text LLM failed: {result.get('error')}")
 
         else:
             # No text found - likely a scanned PDF, use VLM
@@ -223,35 +229,34 @@ async def process_pdf_hybrid(pdf_bytes: bytes) -> ProcessingResponse:
                     error="No pages found in PDF"
                 )
 
+            # Process each page with VLM and merge results
             for i, (img_bytes, img_base64) in enumerate(images):
                 page_num = i + 1
                 print(f"[Hybrid] Processing page {page_num} with VLM...")
 
-                result = await process_with_vlm(img_base64, page_num)
+                result = await process_with_vlm(img_base64)
 
                 if result["success"]:
-                    all_extracted_data.append(result["data"])
+                    page_data = result["data"]
+                    # Take supplier from first page that has it
+                    if not merged_result["supplier"] and page_data.get("supplier"):
+                        merged_result["supplier"] = page_data["supplier"]
+                    # Merge items from all pages
+                    if page_data.get("items"):
+                        merged_result["items"].extend(page_data["items"])
                     print(f"[Hybrid] Page {page_num} completed successfully")
                 else:
                     print(f"[Hybrid] Page {page_num} failed: {result.get('error')} - skipping")
-                    all_extracted_data.append({
-                        "page_number": page_num,
-                        "error": result.get("error")
-                    })
 
         processing_time = time.time() - start_time
 
         return ProcessingResponse(
             status=ProcessingStatus.SUCCESS,
-            data={
-                "pages": all_extracted_data,
-                "total_pages": len(all_extracted_data),
-                "extraction_method": extraction_method
-            },
+            data=merged_result,
             metadata=ProcessingMetadata(
                 model_used=settings.model_text if extraction_method == "text_llm" else settings.model_qwen,
                 processing_time_seconds=round(processing_time, 2),
-                pages_processed=len(all_extracted_data),
+                pages_processed=len(text_result["pages"]) if text_result["has_text"] else len(images),
                 pdf_dpi=settings.pdf_dpi
             )
         )
