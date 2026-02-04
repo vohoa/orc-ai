@@ -1,15 +1,15 @@
 """
-OCR AI - Model 1 Service (Two-Step: DeepSeek-OCR + Qwen3-VL)
-Step 1: DeepSeek-OCR extracts text from image to Markdown
-Step 2: Qwen3-VL converts Markdown to structured JSON
+OCR AI - Model 1 Service (Two-Step: PDFPlumber + Qwen3-VL)
+Step 1: PDFPlumber extracts text from PDF
+Step 2: Qwen3-VL converts text to structured JSON
 """
 import time
-import asyncio
+import pdfplumber
+from io import BytesIO
 from typing import Dict, Any, List, Set
 
 from app.config import settings
 from app.services.ollama_client import ollama_client
-from app.utils.pdf_handler import pdf_to_images
 from app.utils.json_converter import extract_json_from_response, markdown_to_json
 from app.api.schemas import ProcessingResponse, ProcessingMetadata, ProcessingStatus
 
@@ -48,23 +48,11 @@ OUTPUT_SCHEMA = {
 }
 
 
-# Step 1: OCR Prompt for DeepSeek-OCR (extract text to Markdown)
-OCR_PROMPT = """Extract all text from this document image into Markdown format.
-Preserve the structure including:
-- Tables (use Markdown table syntax with | separators)
-- Headers and sections
-- All numbers and prices exactly as shown
-- Date formats (YYYY年M月D日)
-- Company names and addresses
-
-Output clean Markdown text only. No explanations."""
-
-
-# Step 2: Conversion Prompt for Qwen3-VL (Markdown to JSON)
+# Conversion Prompt for Qwen3-VL (Text to JSON)
 CONVERSION_PROMPT = """You are an extraction engine. Return ONLY a valid JSON object (RFC 8259). No markdown, no explanations, no extra text, no code fences.
 
-Input Markdown:
-{markdown_text}
+Input Text:
+{text}
 
 Task:
 1) Extract the supplier name (the sender company/branch) into supplier.
@@ -97,20 +85,20 @@ Output constraints:
 - items must be a flat array (do not nest/group by location or product).
 
 Required JSON shape:
-{
+{{
   "supplier": "string",
   "items": [
-    {
+    {{
       "location": "string",
       "product_name": "string",
       "period_from": "YYYY-MM-DD",
       "period_to": "YYYY-MM-DD",
       "unit_price": 0
-    }
+    }}
   ]
-}
+}}
 
-Now perform the extraction from the provided Markdown and return the JSON object only."""
+Now perform the extraction from the provided text and return the JSON object only."""
 
 
 def validate_extracted_data(data: Dict[str, Any]) -> Dict[str, Any]:
@@ -181,33 +169,51 @@ def validate_extracted_data(data: Dict[str, Any]) -> Dict[str, Any]:
     }
 
 
-async def process_with_two_step(img_base64: str, page_num: int) -> Dict[str, Any]:
+def extract_text_from_pdf(pdf_bytes: bytes) -> List[Dict[str, Any]]:
     """
-    Process image with two-step approach:
-    Step 1: DeepSeek-OCR extracts text to Markdown
-    Step 2: Qwen3-VL converts Markdown to structured JSON
+    Extract text from PDF using pdfplumber.
+
+    Returns:
+        List of dicts with page_number and text for each page
+    """
+    pages_text = []
+    with pdfplumber.open(BytesIO(pdf_bytes)) as pdf:
+        for i, page in enumerate(pdf.pages):
+            text = page.extract_text() or ""
+            # Also try to extract tables
+            tables = page.extract_tables() or []
+            table_text = ""
+            for table in tables:
+                for row in table:
+                    if row:
+                        table_text += " | ".join([str(cell) if cell else "" for cell in row]) + "\n"
+
+            combined_text = text
+            if table_text:
+                combined_text += "\n\n[Tables]\n" + table_text
+
+            pages_text.append({
+                "page_number": i + 1,
+                "text": combined_text,
+                "text_length": len(combined_text)
+            })
+    return pages_text
+
+
+async def process_page_with_llm(text: str, page_num: int) -> Dict[str, Any]:
+    """
+    Process extracted text with Qwen3-VL to convert to structured JSON.
     """
     try:
-        # Step 1: OCR with DeepSeek-OCR
-        print(f"[Model1] Page {page_num} - Step 1: OCR with {settings.model_deepseek_ocr}...")
-        ocr_response = await ollama_client.generate_with_image(
-            model=settings.model_deepseek_ocr,
-            prompt=OCR_PROMPT,
-            image_base64=img_base64
-        )
+        if not text or len(text.strip()) < 10:
+            return {"success": False, "error": "No text extracted from page"}
 
-        if not ocr_response:
-            return {"success": False, "error": "Step 1 failed: No OCR response"}
-
-        print(f"[Model1] Page {page_num} - Step 1 complete: {len(ocr_response)} chars extracted")
-
-        # Step 2: Convert Markdown to JSON with Qwen3-VL
-        print(f"[Model1] Page {page_num} - Step 2: Convert to JSON with {settings.model_qwen}...")
-        conversion_prompt = CONVERSION_PROMPT.format(markdown_text=ocr_response)
+        print(f"[Model1] Page {page_num} - Converting text to JSON with {settings.model_qwen}...")
+        conversion_prompt = CONVERSION_PROMPT.format(text=text)
         json_response = await ollama_client.generate_text(
             model=settings.model_qwen,
-            prompt=conversion_prompt,
-            format=OUTPUT_SCHEMA
+            prompt=conversion_prompt
+            # Note: format parameter removed - qwen3-vl doesn't support structured output for text-only
         )
 
         if json_response:
@@ -216,8 +222,8 @@ async def process_with_two_step(img_base64: str, page_num: int) -> Dict[str, Any
                 # Validate the extracted data
                 validated = validate_extracted_data(json_data)
                 validated["page_number"] = page_num
-                validated["extraction_method"] = "two_step"
-                validated["ocr_text_length"] = len(ocr_response)
+                validated["extraction_method"] = "pdfplumber_llm"
+                validated["text_length"] = len(text)
                 validated["raw_response_length"] = len(json_response)
 
                 return {"success": True, "data": validated}
@@ -228,14 +234,14 @@ async def process_with_two_step(img_base64: str, page_num: int) -> Dict[str, Any
                     "data": {
                         "page_number": page_num,
                         "raw_response": json_response,
-                        "ocr_text": ocr_response[:500],  # First 500 chars for debugging
+                        "extracted_text": text[:500],
                         "parsed": markdown_to_json(json_response),
-                        "extraction_method": "two_step",
+                        "extraction_method": "pdfplumber_llm",
                         "validation_issues": [{"type": "ParseError", "detail": "Could not parse JSON from response"}]
                     }
                 }
 
-        return {"success": False, "error": "Step 2 failed: No JSON response"}
+        return {"success": False, "error": "No JSON response from LLM"}
 
     except Exception as e:
         return {"success": False, "error": str(e)}
@@ -244,10 +250,9 @@ async def process_with_two_step(img_base64: str, page_num: int) -> Dict[str, Any
 async def process_pdf_model1(pdf_bytes: bytes) -> ProcessingResponse:
     """
     Process PDF using two-step approach:
-    1. Convert each PDF page to PNG
-    2. Step 1: DeepSeek-OCR extracts Markdown from image
-    3. Step 2: Qwen3-VL converts Markdown to structured JSON
-    4. Validate extracted data
+    1. PDFPlumber extracts text from PDF
+    2. Qwen3-VL converts text to structured JSON
+    3. Validate extracted data
 
     Args:
         pdf_bytes: PDF file content
@@ -258,63 +263,42 @@ async def process_pdf_model1(pdf_bytes: bytes) -> ProcessingResponse:
     start_time = time.time()
 
     try:
-        # Convert PDF to images
-        print(f"[Model1] Converting PDF to images at {settings.pdf_dpi} DPI...")
-        images = pdf_to_images(pdf_bytes)
+        # Step 1: Extract text from PDF using pdfplumber
+        print(f"[Model1] Step 1: Extracting text from PDF with pdfplumber...")
+        pages = extract_text_from_pdf(pdf_bytes)
 
-        if not images:
+        if not pages:
             return ProcessingResponse(
                 status=ProcessingStatus.ERROR,
                 error="No pages found in PDF"
             )
 
-        print(f"[Model1] Found {len(images)} page(s). Processing with two-step approach...")
-        print(f"[Model1] Step 1: {settings.model_deepseek_ocr} | Step 2: {settings.model_qwen}")
+        print(f"[Model1] Found {len(pages)} page(s). Processing with {settings.model_qwen}...")
 
         all_extracted_data = []
         total_valid_items = 0
         total_issues = 0
 
-        # Process each page with two-step approach
-        for i, (_, img_base64) in enumerate(images):
-            page_num = i + 1
-            print(f"[Model1] Processing page {page_num}/{len(images)}...")
+        # Step 2: Process each page with LLM
+        for page_info in pages:
+            page_num = page_info["page_number"]
+            text = page_info["text"]
+            print(f"[Model1] Processing page {page_num}/{len(pages)} ({page_info['text_length']} chars)...")
 
-            # Retry logic for stability
-            max_retries = 3
-            result = {"success": False, "error": "No attempts made"}
-
-            for attempt in range(max_retries):
-                result = await process_with_two_step(img_base64, page_num)
-
-                if result["success"]:
-                    # Check if we got valid items
-                    valid_count = result.get("data", {}).get("valid_count", 0)
-                    if valid_count > 0 or attempt == max_retries - 1:
-                        break
-                    else:
-                        print(f"[Model1] Page {page_num} attempt {attempt + 1}: No valid items, retrying...")
-
-                print(f"[Model1] Page {page_num} attempt {attempt + 1} failed: {result.get('error')}")
-                if attempt < max_retries - 1:
-                    await asyncio.sleep(5)
+            result = await process_page_with_llm(text, page_num)
 
             if result["success"]:
                 data = result["data"]
                 all_extracted_data.append(data)
                 total_valid_items += data.get("valid_count", 0)
                 total_issues += len(data.get("validation_issues", []))
+                print(f"[Model1] Page {page_num} completed - valid items: {data.get('valid_count', 0)}")
             else:
+                print(f"[Model1] Page {page_num} failed: {result.get('error')} - skipping")
                 all_extracted_data.append({
                     "page_number": page_num,
                     "error": result.get("error")
                 })
-
-            print(f"[Model1] Page {page_num} completed - valid items: {result.get('data', {}).get('valid_count', 0)}")
-
-            # Delay between pages to avoid connection overload
-            if i < len(images) - 1:
-                await asyncio.sleep(2)
 
         processing_time = time.time() - start_time
 
@@ -325,13 +309,13 @@ async def process_pdf_model1(pdf_bytes: bytes) -> ProcessingResponse:
                 "total_pages": len(all_extracted_data),
                 "total_valid_items": total_valid_items,
                 "total_validation_issues": total_issues,
-                "extraction_method": "two_step"
+                "extraction_method": "pdfplumber_llm"
             },
             metadata=ProcessingMetadata(
-                model_used=f"{settings.model_deepseek_ocr} + {settings.model_qwen}",
+                model_used=settings.model_qwen,
                 processing_time_seconds=round(processing_time, 2),
                 pages_processed=len(all_extracted_data),
-                pdf_dpi=settings.pdf_dpi
+                pdf_dpi=0  # Not using images
             )
         )
 
@@ -340,10 +324,10 @@ async def process_pdf_model1(pdf_bytes: bytes) -> ProcessingResponse:
             status=ProcessingStatus.ERROR,
             error=str(e),
             metadata=ProcessingMetadata(
-                model_used=f"{settings.model_deepseek_ocr} + {settings.model_qwen}",
+                model_used=settings.model_qwen,
                 processing_time_seconds=round(time.time() - start_time, 2),
                 pages_processed=0,
-                pdf_dpi=settings.pdf_dpi
+                pdf_dpi=0
             )
         )
     except Exception as e:
