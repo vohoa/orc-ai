@@ -403,6 +403,114 @@ async def process_with_model1_full(
     }
 
 
+@router.post("/process/ocr-markdown")
+async def process_ocr_to_markdown(
+    file: UploadFile = File(...),
+    save: bool = True
+):
+    """
+    Process PDF pages to Markdown using DeepSeek-OCR model.
+
+    Pipeline:
+    1. Convert each PDF page to image
+    2. Send image to deepseek-ocr:3b model
+    3. Return markdown for each page
+
+    Args:
+        file: PDF file to process
+        save: If True, save markdown result to file (default: True)
+
+    Returns:
+        Markdown content for each page
+    """
+    import os
+    from datetime import datetime
+    from app.utils.pdf_handler import pdf_to_images
+
+    if not file.filename.lower().endswith('.pdf'):
+        raise HTTPException(status_code=400, detail="Only PDF files are supported")
+
+    # Check if model is available
+    model_exists = await ollama_client.check_model_exists(settings.model_deepseek_ocr)
+    if not model_exists:
+        raise HTTPException(
+            status_code=503,
+            detail=f"Model {settings.model_deepseek_ocr} not found. Run: ollama pull {settings.model_deepseek_ocr}"
+        )
+
+    # Read PDF content
+    pdf_bytes = await file.read()
+    filename = file.filename
+    base_name = filename.rsplit('.', 1)[0] if filename else "result"
+
+    # Convert PDF to images
+    images = pdf_to_images(pdf_bytes)
+
+    if not images:
+        raise HTTPException(status_code=400, detail="No pages found in PDF")
+
+    # Process each page
+    pages_markdown = []
+    all_markdown = ""
+
+    for i, (img_bytes, img_base64) in enumerate(images):
+        page_num = i + 1
+        print(f"[OCR-Markdown] Processing page {page_num}/{len(images)}...")
+
+        try:
+            response = await ollama_client.generate_with_image(
+                model=settings.model_deepseek_ocr,
+                prompt="Convert this document image to markdown format. Preserve all text, tables, and structure.",
+                image_base64=img_base64
+            )
+
+            if response:
+                pages_markdown.append({
+                    "page": page_num,
+                    "markdown": response
+                })
+                all_markdown += f"\n\n<!-- Page {page_num} -->\n\n{response}"
+                print(f"[OCR-Markdown] Page {page_num} completed")
+            else:
+                pages_markdown.append({
+                    "page": page_num,
+                    "markdown": None,
+                    "error": "No response from model"
+                })
+                print(f"[OCR-Markdown] Page {page_num} failed: No response")
+
+        except Exception as e:
+            pages_markdown.append({
+                "page": page_num,
+                "markdown": None,
+                "error": str(e)
+            })
+            print(f"[OCR-Markdown] Page {page_num} failed: {str(e)}")
+
+    # Save result if requested
+    saved_file = None
+    if save:
+        os.makedirs(settings.reports_dir, exist_ok=True)
+        timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+        output_path = os.path.join(settings.reports_dir, f"{base_name}_ocr_{timestamp}.md")
+
+        with open(output_path, 'w', encoding='utf-8') as f:
+            f.write(f"# OCR Result: {filename}\n")
+            f.write(f"Generated: {datetime.now().isoformat()}\n")
+            f.write(f"Model: {settings.model_deepseek_ocr}\n")
+            f.write(f"Total pages: {len(images)}\n")
+            f.write(all_markdown)
+
+        saved_file = output_path
+
+    return {
+        "success": True,
+        "total_pages": len(images),
+        "pages": pages_markdown,
+        "saved_file": saved_file
+    }
+
+
 @router.post("/process/hybrid")
 async def process_with_hybrid(
     file: UploadFile = File(...),
