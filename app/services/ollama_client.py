@@ -105,36 +105,45 @@ class OllamaClient:
         return None
     
     async def generate_text(
-        self, 
-        model: str, 
+        self,
+        model: str,
         prompt: str,
-        stream: bool = False
+        stream: bool = False,
+        format: Optional[Dict[str, Any]] = None
     ) -> Optional[str]:
         """
         Generate response from model with text-only input
-        
+
         Args:
             model: Model name
             prompt: Text prompt
             stream: Whether to stream response
-            
+            format: JSON Schema for structured outputs (Ollama structured outputs)
+
         Returns:
             Generated text response or None on error
         """
         try:
+            # Build request payload
+            payload = {
+                "model": model,
+                "prompt": prompt,
+                "stream": stream,
+            }
+
+            # Add format for structured outputs if provided
+            if format is not None:
+                payload["format"] = format
+
             # verify=False to handle ngrok SSL issues
             async with httpx.AsyncClient(
-                timeout=self.timeout, 
+                timeout=self.timeout,
                 headers=self.NGROK_HEADERS,
                 verify=False
             ) as client:
                 response = await client.post(
                     f"{self.base_url}/api/generate",
-                    json={
-                        "model": model,
-                        "prompt": prompt,
-                        "stream": stream,
-                    }
+                    json=payload
                 )
                 
                 if response.status_code == 200:

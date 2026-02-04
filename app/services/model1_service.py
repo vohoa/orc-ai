@@ -1,6 +1,7 @@
 """
-OCR AI - Model 1 Service (VLM-only with Structured Outputs)
-Converts PDF pages to PNG (300 DPI) and processes with GLM-OCR for accurate table extraction
+OCR AI - Model 1 Service (Two-Step: DeepSeek-OCR + Qwen3-VL)
+Step 1: DeepSeek-OCR extracts text from image to Markdown
+Step 2: Qwen3-VL converts Markdown to structured JSON
 """
 import time
 import asyncio
@@ -47,8 +48,23 @@ OUTPUT_SCHEMA = {
 }
 
 
-# Prompt for VLM extraction (no markdown formatting)
-VLM_EXTRACTION_PROMPT = """You are an extraction engine. Return ONLY a valid JSON object (RFC 8259). No markdown, no explanations, no extra text, no code fences.
+# Step 1: OCR Prompt for DeepSeek-OCR (extract text to Markdown)
+OCR_PROMPT = """Extract all text from this document image into Markdown format.
+Preserve the structure including:
+- Tables (use Markdown table syntax with | separators)
+- Headers and sections
+- All numbers and prices exactly as shown
+- Date formats (YYYY年M月D日)
+- Company names and addresses
+
+Output clean Markdown text only. No explanations."""
+
+
+# Step 2: Conversion Prompt for Qwen3-VL (Markdown to JSON)
+CONVERSION_PROMPT = """You are an extraction engine. Return ONLY a valid JSON object (RFC 8259). No markdown, no explanations, no extra text, no code fences.
+
+Input Markdown:
+{markdown_text}
 
 Task:
 1) Extract the supplier name (the sender company/branch) into supplier.
@@ -94,7 +110,7 @@ Required JSON shape:
   ]
 }
 
-Now perform the extraction from the provided input and return the JSON object only."""
+Now perform the extraction from the provided Markdown and return the JSON object only."""
 
 
 def validate_extracted_data(data: Dict[str, Any]) -> Dict[str, Any]:
@@ -165,26 +181,44 @@ def validate_extracted_data(data: Dict[str, Any]) -> Dict[str, Any]:
     }
 
 
-async def process_with_vlm(img_base64: str, page_num: int) -> Dict[str, Any]:
+async def process_with_two_step(img_base64: str, page_num: int) -> Dict[str, Any]:
     """
-    Process image with VLM using structured outputs
+    Process image with two-step approach:
+    Step 1: DeepSeek-OCR extracts text to Markdown
+    Step 2: Qwen3-VL converts Markdown to structured JSON
     """
     try:
-        response = await ollama_client.generate_with_image(
-            model=settings.model_qwen,
-            prompt=VLM_EXTRACTION_PROMPT,
-            image_base64=img_base64,
-            format=OUTPUT_SCHEMA  # Structured outputs
+        # Step 1: OCR with DeepSeek-OCR
+        print(f"[Model1] Page {page_num} - Step 1: OCR with {settings.model_deepseek_ocr}...")
+        ocr_response = await ollama_client.generate_with_image(
+            model=settings.model_deepseek_ocr,
+            prompt=OCR_PROMPT,
+            image_base64=img_base64
         )
 
-        if response:
-            json_data = extract_json_from_response(response)
+        if not ocr_response:
+            return {"success": False, "error": "Step 1 failed: No OCR response"}
+
+        print(f"[Model1] Page {page_num} - Step 1 complete: {len(ocr_response)} chars extracted")
+
+        # Step 2: Convert Markdown to JSON with Qwen3-VL
+        print(f"[Model1] Page {page_num} - Step 2: Convert to JSON with {settings.model_qwen}...")
+        conversion_prompt = CONVERSION_PROMPT.format(markdown_text=ocr_response)
+        json_response = await ollama_client.generate_text(
+            model=settings.model_qwen,
+            prompt=conversion_prompt,
+            format=OUTPUT_SCHEMA
+        )
+
+        if json_response:
+            json_data = extract_json_from_response(json_response)
             if json_data:
                 # Validate the extracted data
                 validated = validate_extracted_data(json_data)
                 validated["page_number"] = page_num
-                validated["extraction_method"] = "vlm"
-                validated["raw_response_length"] = len(response)
+                validated["extraction_method"] = "two_step"
+                validated["ocr_text_length"] = len(ocr_response)
+                validated["raw_response_length"] = len(json_response)
 
                 return {"success": True, "data": validated}
             else:
@@ -193,14 +227,15 @@ async def process_with_vlm(img_base64: str, page_num: int) -> Dict[str, Any]:
                     "success": True,
                     "data": {
                         "page_number": page_num,
-                        "raw_response": response,
-                        "parsed": markdown_to_json(response),
-                        "extraction_method": "vlm",
+                        "raw_response": json_response,
+                        "ocr_text": ocr_response[:500],  # First 500 chars for debugging
+                        "parsed": markdown_to_json(json_response),
+                        "extraction_method": "two_step",
                         "validation_issues": [{"type": "ParseError", "detail": "Could not parse JSON from response"}]
                     }
                 }
 
-        return {"success": False, "error": "No response from VLM"}
+        return {"success": False, "error": "Step 2 failed: No JSON response"}
 
     except Exception as e:
         return {"success": False, "error": str(e)}
@@ -208,11 +243,11 @@ async def process_with_vlm(img_base64: str, page_num: int) -> Dict[str, Any]:
 
 async def process_pdf_model1(pdf_bytes: bytes) -> ProcessingResponse:
     """
-    Process PDF using VLM-only approach with structured outputs
-
-    1. Convert each PDF page to PNG (300 DPI)
-    2. Send to Ollama GLM-OCR with JSON schema for structured output
-    3. Validate extracted data
+    Process PDF using two-step approach:
+    1. Convert each PDF page to PNG
+    2. Step 1: DeepSeek-OCR extracts Markdown from image
+    3. Step 2: Qwen3-VL converts Markdown to structured JSON
+    4. Validate extracted data
 
     Args:
         pdf_bytes: PDF file content
@@ -223,8 +258,8 @@ async def process_pdf_model1(pdf_bytes: bytes) -> ProcessingResponse:
     start_time = time.time()
 
     try:
-        # Convert PDF to images (300 DPI from config)
-        print(f"[Model1-VLM] Converting PDF to images at {settings.pdf_dpi} DPI...")
+        # Convert PDF to images
+        print(f"[Model1] Converting PDF to images at {settings.pdf_dpi} DPI...")
         images = pdf_to_images(pdf_bytes)
 
         if not images:
@@ -233,23 +268,24 @@ async def process_pdf_model1(pdf_bytes: bytes) -> ProcessingResponse:
                 error="No pages found in PDF"
             )
 
-        print(f"[Model1-VLM] Found {len(images)} page(s). Processing with {settings.model_qwen}...")
+        print(f"[Model1] Found {len(images)} page(s). Processing with two-step approach...")
+        print(f"[Model1] Step 1: {settings.model_deepseek_ocr} | Step 2: {settings.model_qwen}")
 
         all_extracted_data = []
         total_valid_items = 0
         total_issues = 0
 
-        # Process each page with VLM
+        # Process each page with two-step approach
         for i, (_, img_base64) in enumerate(images):
             page_num = i + 1
-            print(f"[Model1-VLM] Processing page {page_num}/{len(images)}...")
+            print(f"[Model1] Processing page {page_num}/{len(images)}...")
 
-            # Retry logic for VLM stability
+            # Retry logic for stability
             max_retries = 3
             result = {"success": False, "error": "No attempts made"}
 
             for attempt in range(max_retries):
-                result = await process_with_vlm(img_base64, page_num)
+                result = await process_with_two_step(img_base64, page_num)
 
                 if result["success"]:
                     # Check if we got valid items
@@ -257,9 +293,9 @@ async def process_pdf_model1(pdf_bytes: bytes) -> ProcessingResponse:
                     if valid_count > 0 or attempt == max_retries - 1:
                         break
                     else:
-                        print(f"[Model1-VLM] Page {page_num} attempt {attempt + 1}: No valid items, retrying...")
+                        print(f"[Model1] Page {page_num} attempt {attempt + 1}: No valid items, retrying...")
 
-                print(f"[Model1-VLM] Page {page_num} attempt {attempt + 1} failed: {result.get('error')}")
+                print(f"[Model1] Page {page_num} attempt {attempt + 1} failed: {result.get('error')}")
                 if attempt < max_retries - 1:
                     await asyncio.sleep(5)
 
@@ -274,7 +310,7 @@ async def process_pdf_model1(pdf_bytes: bytes) -> ProcessingResponse:
                     "error": result.get("error")
                 })
 
-            print(f"[Model1-VLM] Page {page_num} completed - valid items: {result.get('data', {}).get('valid_count', 0)}")
+            print(f"[Model1] Page {page_num} completed - valid items: {result.get('data', {}).get('valid_count', 0)}")
 
             # Delay between pages to avoid connection overload
             if i < len(images) - 1:
@@ -289,10 +325,10 @@ async def process_pdf_model1(pdf_bytes: bytes) -> ProcessingResponse:
                 "total_pages": len(all_extracted_data),
                 "total_valid_items": total_valid_items,
                 "total_validation_issues": total_issues,
-                "extraction_method": "vlm"
+                "extraction_method": "two_step"
             },
             metadata=ProcessingMetadata(
-                model_used=settings.model_qwen,
+                model_used=f"{settings.model_deepseek_ocr} + {settings.model_qwen}",
                 processing_time_seconds=round(processing_time, 2),
                 pages_processed=len(all_extracted_data),
                 pdf_dpi=settings.pdf_dpi
@@ -304,7 +340,7 @@ async def process_pdf_model1(pdf_bytes: bytes) -> ProcessingResponse:
             status=ProcessingStatus.ERROR,
             error=str(e),
             metadata=ProcessingMetadata(
-                model_used=settings.model_qwen,
+                model_used=f"{settings.model_deepseek_ocr} + {settings.model_qwen}",
                 processing_time_seconds=round(time.time() - start_time, 2),
                 pages_processed=0,
                 pdf_dpi=settings.pdf_dpi
