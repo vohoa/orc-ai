@@ -12,6 +12,7 @@ from app.services.model2_service import process_pdf_model2
 from app.services.hybrid_service import process_pdf_hybrid
 from app.services.ocr_markdown_service import process_pdf_to_markdown
 from app.services.vlm_json_service import process_pdf_to_json
+from app.services.two_step_ocr_service import process_pdf_two_step
 from app.services.comparison_service import generate_comparison_report
 from app.services.report_service import save_report, save_markdown_report, save_processing_report
 from app.services.normalize_service import normalize_extracted_data, normalize_from_file
@@ -604,6 +605,99 @@ async def process_qwen_to_json(
         "total_pages": result["total_pages"],
         "errors": result.get("errors"),
         "saved_file": saved_file
+    }
+
+
+@router.post("/process/deepseek-ocr")
+async def process_deepseek_ocr_to_json(
+    file: UploadFile = File(...),
+    save: bool = True
+):
+    """
+    Process PDF pages to structured JSON using Two-Step approach.
+
+    Pipeline:
+    1. Convert each PDF page to image
+    2. Qwen3-VL converts image to Markdown
+    3. DeepSeek-OCR converts Markdown to structured JSON
+
+    Args:
+        file: PDF file to process
+        save: If True, save JSON result to file (default: True)
+
+    Returns:
+        Structured JSON with supplier and items
+    """
+    import os
+    import json
+    from datetime import datetime
+
+    if not file.filename.lower().endswith('.pdf'):
+        raise HTTPException(status_code=400, detail="Only PDF files are supported")
+
+    # Check if both models are available
+    qwen_exists = await ollama_client.check_model_exists(settings.model_qwen)
+    deepseek_exists = await ollama_client.check_model_exists(settings.model_deepseek_ocr)
+
+    if not qwen_exists:
+        raise HTTPException(
+            status_code=503,
+            detail=f"Model {settings.model_qwen} not found. Run: ollama pull {settings.model_qwen}"
+        )
+    if not deepseek_exists:
+        raise HTTPException(
+            status_code=503,
+            detail=f"Model {settings.model_deepseek_ocr} not found. Run: ollama pull {settings.model_deepseek_ocr}"
+        )
+
+    # Read PDF content
+    pdf_bytes = await file.read()
+    filename = file.filename
+    base_name = filename.rsplit('.', 1)[0] if filename else "result"
+
+    # Process with two-step service
+    result = await process_pdf_two_step(
+        pdf_bytes,
+        vlm_model=settings.model_qwen,
+        text_model=settings.model_deepseek_ocr
+    )
+
+    # Save result if requested
+    saved_files = None
+    if save and result["success"]:
+        os.makedirs(settings.reports_dir, exist_ok=True)
+        timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+
+        # Save JSON
+        json_path = os.path.join(settings.reports_dir, f"{base_name}_two_step_{timestamp}.json")
+        with open(json_path, 'w', encoding='utf-8') as f:
+            json.dump(result["data"], f, indent=2, ensure_ascii=False)
+
+        # Save Markdown (intermediate result)
+        md_path = os.path.join(settings.reports_dir, f"{base_name}_two_step_{timestamp}.md")
+        with open(md_path, 'w', encoding='utf-8') as f:
+            f.write(f"# OCR Result: {filename}\n")
+            f.write(f"Generated: {datetime.now().isoformat()}\n")
+            f.write(f"VLM Model: {settings.model_qwen}\n")
+            f.write(f"Text Model: {settings.model_deepseek_ocr}\n")
+            f.write(result.get("all_markdown", ""))
+
+        saved_files = {
+            "json": json_path,
+            "markdown": md_path
+        }
+
+    return {
+        "success": result["success"],
+        "data": result["data"],
+        "total_pages": result.get("total_pages"),
+        "processing_time_seconds": result.get("processing_time_seconds"),
+        "models_used": {
+            "vlm": settings.model_qwen,
+            "text": settings.model_deepseek_ocr
+        },
+        "saved_files": saved_files,
+        "error": result.get("error")
     }
 
 
