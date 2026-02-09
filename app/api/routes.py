@@ -10,6 +10,8 @@ from app.services.ollama_client import ollama_client
 from app.services.model1_service import process_pdf_model1
 from app.services.model2_service import process_pdf_model2
 from app.services.hybrid_service import process_pdf_hybrid
+from app.services.docling_service import process_pdf_docling_export
+from app.services.docling_vlm_service import process_pdf_docling_full
 from app.services.ocr_markdown_service import process_pdf_to_markdown, process_page_to_markdown
 from app.utils.pdf_handler import pdf_to_images
 from app.services.vlm_json_service import process_pdf_to_json
@@ -1052,6 +1054,142 @@ async def process_with_hybrid(
         "success": result_dict.get('status') == 'success',
         "data": result_dict.get('data'),
         "extraction_method": result_dict.get('data', {}).get('extraction_method'),
+        "saved_file": saved_file,
+        "error": result_dict.get('error')
+    }
+
+
+@router.post("/process/docling-export")
+async def process_docling_export(
+    file: UploadFile = File(...),
+    save: bool = True
+):
+    """
+    Export PDF via Docling (Step 1 + 2 only, no VLM).
+
+    Pipeline:
+    1. Docling converts PDF → DoclingDocument (layout, tables, OCR)
+    2. Export to lossless JSON, DocTags, and Markdown
+
+    Useful for debugging Docling output before sending to VLM.
+
+    Args:
+        file: PDF file to process
+        save: If True, save exports to files (default: True)
+
+    Returns:
+        All 3 export formats + conversion stats
+    """
+    import os
+    import json
+    from datetime import datetime
+
+    if not file.filename.lower().endswith('.pdf'):
+        raise HTTPException(status_code=400, detail="Only PDF files are supported")
+
+    # Read PDF content
+    pdf_bytes = await file.read()
+    filename = file.filename
+    base_name = filename.rsplit('.', 1)[0] if filename else "result"
+
+    # Process with Docling
+    result = await process_pdf_docling_export(pdf_bytes)
+
+    if not result["success"]:
+        raise HTTPException(status_code=500, detail=result.get("error", "Docling conversion failed"))
+
+    # Save exports if requested
+    saved_files = None
+    if save:
+        os.makedirs(settings.reports_dir, exist_ok=True)
+        timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+
+        saved_files = {}
+
+        # Save lossless JSON
+        json_path = os.path.join(settings.reports_dir, f"{base_name}_docling_{timestamp}.json")
+        with open(json_path, 'w', encoding='utf-8') as f:
+            json.dump(result["exports"]["lossless_json"], f, indent=2, ensure_ascii=False, default=str)
+        saved_files["lossless_json"] = json_path
+
+        # Save DocTags
+        doctags_path = os.path.join(settings.reports_dir, f"{base_name}_doctags_{timestamp}.txt")
+        with open(doctags_path, 'w', encoding='utf-8') as f:
+            f.write(result["exports"]["doctags"])
+        saved_files["doctags"] = doctags_path
+
+        # Save Markdown
+        md_path = os.path.join(settings.reports_dir, f"{base_name}_docling_{timestamp}.md")
+        with open(md_path, 'w', encoding='utf-8') as f:
+            f.write(f"# Docling Export: {filename}\n")
+            f.write(f"Generated: {datetime.now().isoformat()}\n\n")
+            f.write(result["exports"]["markdown"])
+        saved_files["markdown"] = md_path
+
+    return {
+        "success": True,
+        "stats": result["stats"],
+        "exports": {
+            "lossless_json": result["exports"]["lossless_json"],
+            "doctags": result["exports"]["doctags"],
+            "markdown": result["exports"]["markdown"],
+        },
+        "saved_files": saved_files
+    }
+
+
+@router.post("/process/docling")
+async def process_with_docling(
+    file: UploadFile = File(...),
+    save: bool = True
+):
+    """
+    Full Docling Pipeline (Step 1 + 2 + 3).
+
+    Pipeline:
+    1. Docling converts PDF → DoclingDocument (layout, tables, OCR)
+    2. Export to DocTags format
+    3. VLM processes DocTags → structured JSON → validate
+
+    Args:
+        file: PDF file to process
+        save: If True, save result to file (default: True)
+
+    Returns:
+        Extracted and validated fuel price data
+    """
+    import os
+    import json
+    from datetime import datetime
+
+    if not file.filename.lower().endswith('.pdf'):
+        raise HTTPException(status_code=400, detail="Only PDF files are supported")
+
+    # Read PDF content
+    pdf_bytes = await file.read()
+    filename = file.filename
+    base_name = filename.rsplit('.', 1)[0] if filename else "result"
+
+    # Run full Docling pipeline
+    result = await process_pdf_docling_full(pdf_bytes)
+    result_dict = result.model_dump() if hasattr(result, 'model_dump') else result.dict()
+
+    # Save result if requested
+    saved_file = None
+    if save:
+        os.makedirs(settings.reports_dir, exist_ok=True)
+        timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+        output_path = os.path.join(settings.reports_dir, f"{base_name}_docling_full_{timestamp}.json")
+
+        with open(output_path, 'w', encoding='utf-8') as f:
+            json.dump(result_dict, f, indent=2, ensure_ascii=False, default=str)
+
+        saved_file = output_path
+
+    return {
+        "success": result_dict.get('status') == 'success',
+        "data": result_dict.get('data'),
+        "metadata": result_dict.get('metadata'),
         "saved_file": saved_file,
         "error": result_dict.get('error')
     }

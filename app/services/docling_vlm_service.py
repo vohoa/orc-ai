@@ -1,0 +1,369 @@
+"""
+OCR AI - Docling VLM Service
+Step 3: VLM receives DocTags/text → returns structured JSON → validate
+"""
+import time
+from typing import Dict, Any, List, Optional, Tuple, Union
+
+from app.config import settings
+from app.services.ollama_client import ollama_client
+from app.utils.json_converter import extract_json_from_response
+
+
+# ──────────────────────────────────────────────
+# Schema definition for JSON validation
+# ──────────────────────────────────────────────
+
+EXPECTED_SCHEMA = {
+    "supplier": {"type": str, "required": True},
+    "items": {
+        "type": list,
+        "required": True,
+        "item_schema": {
+            "location":     {"type": str,            "required": True},
+            "product_name": {"type": str,            "required": True},
+            "period_from":  {"type": str,            "required": True},
+            "period_to":    {"type": str,            "required": True},
+            "unit_price":   {"type": (int, float),   "required": True},
+        }
+    }
+}
+
+
+# ──────────────────────────────────────────────
+# Prompt template for VLM / text LLM
+# ──────────────────────────────────────────────
+
+MARKDOWN_EXTRACTION_PROMPT = """You are a data extraction system. Below is the Markdown representation of a PDF document, which preserves layout, tables, and reading order.
+
+DOCUMENT (Markdown format):
+{markdown}
+
+TASK: Extract fuel price data from this document into structured JSON.
+
+OUTPUT FORMAT (JSON only, no explanation):
+{{
+  "supplier": "supplier/sender company name",
+  "items": [
+    {{
+      "location": "出荷地 name",
+      "product_name": "product name (ハイオク, レギュラー, 灯油, 軽油, etc.)",
+      "period_from": "YYYY-MM-DD",
+      "period_to": "YYYY-MM-DD",
+      "unit_price": 123.4
+    }}
+  ]
+}}
+
+RULES:
+- Extract the supplier/sender name (会社名, 送信者) as "supplier"
+- Create ONE item for EACH unique combination of location + product + price period
+- "location": the 出荷地 or delivery location name
+- "product_name": fuel type (ハイオク, レギュラー, 灯油, 軽油, etc.)
+- "period_from" and "period_to": date range in YYYY-MM-DD format
+- "unit_price": numeric value only (not string), e.g. 145.1
+- Keep Japanese text exactly as shown
+- Return ONLY valid JSON, no explanation
+
+JSON output:"""
+
+
+# ──────────────────────────────────────────────
+# JSON Validation
+# ──────────────────────────────────────────────
+
+def validate_extracted_json(
+    data: Dict[str, Any],
+    schema: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    """
+    Validate extracted JSON against schema (type check + required fields).
+
+    Args:
+        data: The JSON dict to validate
+        schema: Schema definition. Defaults to EXPECTED_SCHEMA.
+
+    Returns:
+        Dict with:
+          - valid: bool
+          - errors: list of error messages (empty if valid)
+    """
+    if schema is None:
+        schema = EXPECTED_SCHEMA
+
+    errors: List[str] = []
+
+    for field_name, field_spec in schema.items():
+        expected_type = field_spec["type"]
+        required = field_spec.get("required", False)
+
+        # Check required field existence
+        if field_name not in data or data[field_name] is None:
+            if required:
+                errors.append(f"Missing required field: '{field_name}'")
+            continue
+
+        value = data[field_name]
+
+        # Type check
+        if not isinstance(value, expected_type):
+            errors.append(
+                f"Field '{field_name}' has wrong type: "
+                f"expected {expected_type}, got {type(value).__name__}"
+            )
+            continue
+
+        # If it's a list with item_schema, validate each item
+        item_schema = field_spec.get("item_schema")
+        if item_schema and isinstance(value, list):
+            if len(value) == 0 and required:
+                errors.append(f"Field '{field_name}' is required but empty list")
+
+            for i, item in enumerate(value):
+                if not isinstance(item, dict):
+                    errors.append(
+                        f"Item {i} in '{field_name}' is not a dict: {type(item).__name__}"
+                    )
+                    continue
+
+                for item_field, item_spec in item_schema.items():
+                    item_required = item_spec.get("required", False)
+                    item_type = item_spec["type"]
+
+                    if item_field not in item or item[item_field] is None:
+                        if item_required:
+                            errors.append(
+                                f"Item {i} in '{field_name}': missing required field '{item_field}'"
+                            )
+                        continue
+
+                    if not isinstance(item[item_field], item_type):
+                        errors.append(
+                            f"Item {i} in '{field_name}': field '{item_field}' "
+                            f"has wrong type: expected {item_type}, "
+                            f"got {type(item[item_field]).__name__}"
+                        )
+
+    return {
+        "valid": len(errors) == 0,
+        "errors": errors,
+    }
+
+
+# ──────────────────────────────────────────────
+# VLM Processing
+# ──────────────────────────────────────────────
+
+async def process_markdown_with_vlm(
+    markdown: str,
+    model: Optional[str] = None,
+) -> Dict[str, Any]:
+    """
+    Step 3: Send Markdown to text LLM → get JSON → validate.
+
+    Args:
+        markdown: Markdown string from Docling export
+        model: Model name to use. Defaults to settings.model_text
+
+    Returns:
+        Dict with success, data, validation result, and timing
+    """
+    if model is None:
+        model = settings.model_text
+
+    start_time = time.time()
+
+    # Truncate extremely long Markdown to avoid context overflow
+    max_chars = 30_000
+    if len(markdown) > max_chars:
+        print(f"[Docling-VLM] Markdown truncated from {len(markdown)} to {max_chars} chars")
+        markdown = markdown[:max_chars] + "\n... [truncated]"
+
+    prompt = MARKDOWN_EXTRACTION_PROMPT.format(markdown=markdown)
+
+    try:
+        print(f"[Docling-VLM] Sending Markdown ({len(markdown)} chars) to {model}...")
+        response = await ollama_client.generate_text(
+            model=model,
+            prompt=prompt,
+        )
+
+        if not response:
+            return {
+                "success": False,
+                "error": "Empty response from model",
+                "data": None,
+                "validation": None,
+            }
+
+        # Parse JSON from response
+        json_data = extract_json_from_response(response)
+        if not json_data:
+            return {
+                "success": False,
+                "error": "No valid JSON found in model response",
+                "data": None,
+                "validation": None,
+                "raw_response": response[:500],
+            }
+
+        # Validate extracted JSON
+        validation = validate_extracted_json(json_data)
+        processing_time = time.time() - start_time
+
+        print(f"[Docling-VLM] Extraction completed in {processing_time:.2f}s")
+        print(f"[Docling-VLM] Validation: {'PASS' if validation['valid'] else 'FAIL'}")
+        if not validation["valid"]:
+            for err in validation["errors"]:
+                print(f"[Docling-VLM]   ⚠ {err}")
+
+        return {
+            "success": True,
+            "data": json_data,
+            "validation": validation,
+            "processing_time_seconds": round(processing_time, 2),
+            "model_used": model,
+        }
+
+    except Exception as e:
+        print(f"[Docling-VLM] Error: {str(e)}")
+        return {
+            "success": False,
+            "error": str(e),
+            "data": None,
+            "validation": None,
+        }
+
+
+# ──────────────────────────────────────────────
+# Full Pipeline (Step 1 + 2 + 3) — Per-Page
+# ──────────────────────────────────────────────
+
+async def process_pdf_docling_full(pdf_bytes: bytes) -> Dict[str, Any]:
+    """
+    Full Docling pipeline (per-page processing):
+    1. Docling converts PDF → DoclingDocument
+    2. Export per-page markdown
+    3. Send each page's markdown to LLM → get JSON → validate
+    4. Merge results from all pages
+
+    Args:
+        pdf_bytes: Raw PDF bytes
+
+    Returns:
+        Dict with merged data, per-page details, validation, and timing
+    """
+    from app.services.docling_service import (
+        convert_pdf_with_docling,
+        export_pages_as_markdown,
+    )
+    from app.api.schemas import ProcessingResponse, ProcessingMetadata, ProcessingStatus
+
+    start_time = time.time()
+
+    try:
+        # Step 1: Convert PDF with Docling (layout analysis, OCR)
+        print("[Docling-Full] Step 1: Converting PDF with Docling...")
+        doc = convert_pdf_with_docling(pdf_bytes)
+        step1_time = time.time() - start_time
+        print(f"[Docling-Full] Step 1 completed in {step1_time:.2f}s")
+
+        # Step 2: Export per-page markdown
+        print("[Docling-Full] Step 2: Exporting per-page markdown...")
+        pages = export_pages_as_markdown(doc)
+        step2_time = time.time() - start_time - step1_time
+        print(f"[Docling-Full] Step 2 completed in {step2_time:.2f}s")
+        print(f"[Docling-Full] Found {len(pages)} pages")
+        for page_no, md in pages:
+            print(f"[Docling-Full]   Page {page_no}: {len(md)} chars")
+
+        if not pages:
+            return ProcessingResponse(
+                status=ProcessingStatus.ERROR,
+                error="No content found in PDF",
+            )
+
+        # Step 3: Process each page with LLM
+        print("[Docling-Full] Step 3: Processing pages with LLM...")
+        merged_supplier = None
+        merged_items = []
+        page_results = []
+        errors = []
+
+        for page_no, page_md in pages:
+            print(f"[Docling-Full]   Processing page {page_no}/{len(pages)}...")
+
+            page_result = await process_markdown_with_vlm(page_md)
+
+            if page_result["success"] and page_result.get("data"):
+                data = page_result["data"]
+
+                # Merge supplier (take first non-null)
+                if not merged_supplier and data.get("supplier"):
+                    merged_supplier = data["supplier"]
+
+                # Merge items
+                if data.get("items"):
+                    merged_items.extend(data["items"])
+                    print(f"[Docling-Full]   Page {page_no}: extracted {len(data['items'])} items")
+                else:
+                    print(f"[Docling-Full]   Page {page_no}: no items found")
+
+                page_results.append({
+                    "page": page_no,
+                    "success": True,
+                    "items_count": len(data.get("items", [])),
+                    "processing_time": page_result.get("processing_time_seconds"),
+                })
+            else:
+                error_msg = page_result.get("error", "Unknown error")
+                print(f"[Docling-Full]   Page {page_no} failed: {error_msg}")
+                errors.append({"page": page_no, "error": error_msg})
+                page_results.append({
+                    "page": page_no,
+                    "success": False,
+                    "error": error_msg,
+                })
+
+        total_time = time.time() - start_time
+
+        # Build merged result
+        merged_data = {
+            "supplier": merged_supplier,
+            "items": merged_items,
+        }
+
+        # Validate merged result
+        validation = validate_extracted_json(merged_data)
+
+        print(f"[Docling-Full] Pipeline completed in {total_time:.2f}s")
+        print(f"[Docling-Full] Total items: {len(merged_items)}, Supplier: {merged_supplier}")
+        print(f"[Docling-Full] Validation: {'PASS' if validation['valid'] else 'FAIL'}")
+
+        if merged_items or merged_supplier:
+            return ProcessingResponse(
+                status=ProcessingStatus.SUCCESS,
+                data={
+                    "extracted": merged_data,
+                    "validation": validation,
+                    "page_results": page_results,
+                },
+                metadata=ProcessingMetadata(
+                    model_used=settings.model_text,
+                    processing_time_seconds=round(total_time, 2),
+                    pages_processed=len(pages),
+                    pdf_dpi=0,
+                ),
+            )
+        else:
+            return ProcessingResponse(
+                status=ProcessingStatus.ERROR,
+                error=f"No data extracted from any page. Errors: {errors}",
+            )
+
+    except Exception as e:
+        print(f"[Docling-Full] Pipeline error: {str(e)}")
+        return ProcessingResponse(
+            status=ProcessingStatus.ERROR,
+            error=f"Docling pipeline error: {str(e)}",
+        )
