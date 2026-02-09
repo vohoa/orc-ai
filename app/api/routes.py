@@ -2,7 +2,7 @@
 OCR AI - API Routes
 """
 from fastapi import APIRouter, UploadFile, File, HTTPException
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, StreamingResponse
 from typing import List
 
 from app.config import settings
@@ -10,7 +10,8 @@ from app.services.ollama_client import ollama_client
 from app.services.model1_service import process_pdf_model1
 from app.services.model2_service import process_pdf_model2
 from app.services.hybrid_service import process_pdf_hybrid
-from app.services.ocr_markdown_service import process_pdf_to_markdown
+from app.services.ocr_markdown_service import process_pdf_to_markdown, process_page_to_markdown
+from app.utils.pdf_handler import pdf_to_images
 from app.services.vlm_json_service import process_pdf_to_json
 from app.services.two_step_ocr_service import process_pdf_two_step
 from app.services.comparison_service import generate_comparison_report
@@ -544,6 +545,90 @@ async def process_qwen_to_markdown(
     }
 
 
+@router.post("/process/qwen-markdown-page")
+async def process_qwen_page_to_markdown(
+    file: UploadFile = File(...),
+    page: int = 1,
+    save: bool = True
+):
+    """
+    Process a single PDF page to Markdown using Qwen3-VL model.
+
+    Args:
+        file: PDF file to process
+        page: Page number to process (1-indexed, default: 1)
+        save: If True, save markdown result to file (default: True)
+
+    Returns:
+        Markdown content for the specified page
+    """
+    import os
+    from datetime import datetime
+
+    if not file.filename.lower().endswith('.pdf'):
+        raise HTTPException(status_code=400, detail="Only PDF files are supported")
+
+    if page < 1:
+        raise HTTPException(status_code=400, detail="Page number must be >= 1")
+
+    # Check if model is available
+    model_exists = await ollama_client.check_model_exists(settings.model_qwen)
+    if not model_exists:
+        raise HTTPException(
+            status_code=503,
+            detail=f"Model {settings.model_qwen} not found. Run: ollama pull {settings.model_qwen}"
+        )
+
+    # Read PDF content
+    pdf_bytes = await file.read()
+    filename = file.filename
+    base_name = filename.rsplit('.', 1)[0] if filename else "result"
+
+    # Convert PDF to images
+    images = pdf_to_images(pdf_bytes)
+
+    if not images:
+        raise HTTPException(status_code=400, detail="No pages found in PDF")
+
+    if page > len(images):
+        raise HTTPException(
+            status_code=400,
+            detail=f"Page {page} not found. PDF has {len(images)} pages"
+        )
+
+    # Get the specific page image (0-indexed)
+    _, img_base64 = images[page - 1]
+
+    # Process single page
+    result = await process_page_to_markdown(img_base64, settings.model_qwen)
+
+    if not result["success"]:
+        raise HTTPException(status_code=400, detail=result.get("error", "Processing failed"))
+
+    # Save result if requested
+    saved_file = None
+    if save:
+        os.makedirs(settings.reports_dir, exist_ok=True)
+        timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+        output_path = os.path.join(settings.reports_dir, f"{base_name}_page{page}_qwen_{timestamp}.md")
+
+        with open(output_path, 'w', encoding='utf-8') as f:
+            f.write(f"# OCR Result: {filename} - Page {page}\n")
+            f.write(f"Generated: {datetime.now().isoformat()}\n")
+            f.write(f"Model: {settings.model_qwen}\n\n")
+            f.write(result["markdown"])
+
+        saved_file = output_path
+
+    return {
+        "success": True,
+        "page": page,
+        "total_pages": len(images),
+        "markdown": result["markdown"],
+        "saved_file": saved_file
+    }
+
+
 @router.post("/process/qwen-json")
 async def process_qwen_to_json(
     file: UploadFile = File(...),
@@ -553,20 +638,27 @@ async def process_qwen_to_json(
     Process PDF pages to structured JSON using Qwen3-VL model.
 
     Pipeline:
-    1. Convert each PDF page to image
-    2. Send image to qwen3-vl:latest model with JSON extraction prompt
-    3. Merge results from all pages into unified JSON
+    1. Convert each PDF page to high-resolution image (300 DPI)
+    2. Auto-split large images into sections for better OCR accuracy
+    3. Send each section to qwen3-vl:latest model with JSON extraction prompt
+    4. Merge results from sections and stream immediately
 
     Args:
         file: PDF file to process
-        save: If True, save JSON result to file (default: True)
+        save: If True, save JSON result to file per page (default: True)
 
     Returns:
-        Structured JSON with supplier and items
+        Streaming JSON response with each page result as it completes
     """
     import os
     import json
     from datetime import datetime
+    from app.utils.pdf_handler import (
+        pdf_to_images_high_res,
+        detect_table_regions,
+        crop_image_region
+    )
+    from app.services.vlm_json_service import process_page_to_json
 
     if not file.filename.lower().endswith('.pdf'):
         raise HTTPException(status_code=400, detail="Only PDF files are supported")
@@ -584,28 +676,117 @@ async def process_qwen_to_json(
     filename = file.filename
     base_name = filename.rsplit('.', 1)[0] if filename else "result"
 
-    # Process with service
-    result = await process_pdf_to_json(pdf_bytes, settings.model_qwen)
+    # Convert PDF to high-res images (300 DPI)
+    images = pdf_to_images_high_res(pdf_bytes, dpi=300)
+    print(f"[VLM-JSON] Using high-res mode (DPI: 300)")
 
-    # Save result if requested
-    saved_file = None
-    if save:
-        os.makedirs(settings.reports_dir, exist_ok=True)
-        timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-        output_path = os.path.join(settings.reports_dir, f"{base_name}_qwen_json_{timestamp}.json")
+    if not images:
+        raise HTTPException(status_code=400, detail="No pages found in PDF")
 
-        with open(output_path, 'w', encoding='utf-8') as f:
-            json.dump(result["data"], f, indent=2, ensure_ascii=False)
+    timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
 
-        saved_file = output_path
+    async def generate_stream():
+        """Generator that yields each page result as it completes"""
+        saved_files = []
+        errors = []
+        total_sections = 0
 
-    return {
-        "success": result["success"],
-        "data": result["data"],
-        "total_pages": result["total_pages"],
-        "errors": result.get("errors"),
-        "saved_file": saved_file
-    }
+        # Send initial info
+        yield json.dumps({
+            "type": "start",
+            "total_pages": len(images),
+            "filename": filename,
+            "dpi": 300
+        }) + "\n"
+
+        for i, (img_bytes, img_base64, pil_img) in enumerate(images):
+            page_num = i + 1
+
+            # Auto-split large images
+            sections_to_process = []
+            regions = detect_table_regions(pil_img)
+
+            if len(regions) > 1:
+                print(f"[VLM-JSON] Page {page_num}: Splitting into {len(regions)} sections")
+                for region in regions:
+                    _, section_base64 = crop_image_region(pil_img, region)
+                    sections_to_process.append(section_base64)
+            else:
+                sections_to_process.append(img_base64)
+
+            # Process each section and merge JSON results
+            merged_data = {"supplier": None, "items": []}
+            section_errors = []
+
+            for section_idx, section_base64 in enumerate(sections_to_process):
+                section_num = section_idx + 1
+                total_sections += 1
+
+                if len(sections_to_process) > 1:
+                    print(f"[VLM-JSON] Processing page {page_num} section {section_num}/{len(sections_to_process)}...")
+                else:
+                    print(f"[VLM-JSON] Processing page {page_num}/{len(images)}...")
+
+                result = await process_page_to_json(section_base64, settings.model_qwen)
+
+                if result["success"]:
+                    section_data = result["data"]
+                    # Merge supplier (take first non-null)
+                    if not merged_data["supplier"] and section_data.get("supplier"):
+                        merged_data["supplier"] = section_data["supplier"]
+                    # Merge items
+                    if section_data.get("items"):
+                        merged_data["items"].extend(section_data["items"])
+                    print(f"[VLM-JSON] Page {page_num} section {section_num} completed")
+                else:
+                    section_errors.append({
+                        "section": section_num,
+                        "error": result.get("error")
+                    })
+                    print(f"[VLM-JSON] Page {page_num} section {section_num} failed: {result.get('error')}")
+
+            page_result = {
+                "type": "page",
+                "page": page_num,
+                "sections": len(sections_to_process),
+                "success": len(section_errors) == 0 and len(merged_data["items"]) > 0,
+                "data": merged_data if merged_data["items"] else None,
+                "error": section_errors if section_errors else None
+            }
+
+            if page_result["success"] and save:
+                os.makedirs(settings.reports_dir, exist_ok=True)
+                output_path = os.path.join(
+                    settings.reports_dir,
+                    f"{base_name}_page{page_num}_{timestamp}.json"
+                )
+
+                with open(output_path, 'w', encoding='utf-8') as f:
+                    json.dump(merged_data, f, indent=2, ensure_ascii=False)
+
+                saved_files.append(output_path)
+                page_result["saved_file"] = output_path
+
+            if not page_result["success"]:
+                errors.append({"page": page_num, "errors": section_errors})
+
+            # Yield page result immediately
+            yield json.dumps(page_result) + "\n"
+
+        # Send final summary
+        yield json.dumps({
+            "type": "complete",
+            "success": len(errors) == 0,
+            "total_pages": len(images),
+            "total_sections": total_sections,
+            "errors": errors if errors else None,
+            "saved_files": saved_files if saved_files else None
+        }) + "\n"
+
+    return StreamingResponse(
+        generate_stream(),
+        media_type="application/x-ndjson"
+    )
 
 
 @router.post("/process/deepseek-ocr")
@@ -698,6 +879,123 @@ async def process_deepseek_ocr_to_json(
         },
         "saved_files": saved_files,
         "error": result.get("error")
+    }
+
+
+@router.post("/process/markdown-to-json")
+async def process_markdown_to_json(
+    markdown_path: str,
+    save: bool = True
+):
+    """
+    Convert Markdown file to structured JSON using Qwen model.
+
+    This endpoint is for testing markdown-to-JSON conversion without
+    going through the PDF -> Image -> VLM pipeline.
+
+    Args:
+        markdown_path: Filename or path to markdown file in reports/ directory
+        save: If True, save JSON result to file (default: True)
+
+    Returns:
+        Structured JSON with supplier and items
+    """
+    import os
+    import json
+    from datetime import datetime
+
+    # Resolve file path
+    if not markdown_path.startswith('/'):
+        full_path = os.path.join(settings.reports_dir, markdown_path)
+    else:
+        full_path = markdown_path
+
+    if not os.path.exists(full_path):
+        raise HTTPException(status_code=404, detail=f"File not found: {markdown_path}")
+
+    if not full_path.lower().endswith('.md'):
+        raise HTTPException(status_code=400, detail="Only Markdown files are supported")
+
+    # Check if model is available
+    model_exists = await ollama_client.check_model_exists(settings.model_qwen)
+    if not model_exists:
+        raise HTTPException(
+            status_code=503,
+            detail=f"Model {settings.model_qwen} not found. Run: ollama pull {settings.model_qwen}"
+        )
+
+    # Read markdown content
+    with open(full_path, 'r', encoding='utf-8') as f:
+        markdown_content = f.read()
+
+    # Prompt for JSON extraction from markdown
+    prompt = f"""Convert this markdown content to JSON format.
+
+MARKDOWN CONTENT:
+{markdown_content}
+
+OUTPUT FORMAT:
+{{
+  "supplier": "supplier/sender company name if found, otherwise null",
+  "items": [
+    {{
+      "location": "出荷地 name",
+      "product_name": "product name (ハイオク, レギュラー, 灯油, 軽油, A重油, LSA, etc.)",
+      "period_from": "YYYY-MM-DD",
+      "period_to": "YYYY-MM-DD",
+      "unit_price": 123.4
+    }}
+  ]
+}}
+
+RULES:
+- Extract supplier/sender name as "supplier" if found in the document
+- Create ONE item for EACH unique location + product + price period combination
+- "period_from" and "period_to": date range in YYYY-MM-DD format (use current year 2026 for month/day dates like 5/1)
+- "unit_price": numeric value only (not string)
+- Keep Japanese text exactly as shown
+- Skip rows with empty price values
+
+Return JSON only, no explanation:"""
+
+    # Call LLM
+    response = await ollama_client.generate_text(
+        model=settings.model_qwen,
+        prompt=prompt
+    )
+
+    if not response:
+        raise HTTPException(status_code=500, detail="No response from model")
+
+    # Parse JSON from response
+    from app.utils.json_converter import extract_json_from_response
+    json_data = extract_json_from_response(response)
+
+    if not json_data:
+        raise HTTPException(
+            status_code=500,
+            detail=f"Failed to parse JSON from response: {response[:500]}"
+        )
+
+    # Save result if requested
+    saved_file = None
+    if save:
+        os.makedirs(settings.reports_dir, exist_ok=True)
+        timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+        base_name = os.path.basename(markdown_path).rsplit('.', 1)[0]
+        output_path = os.path.join(settings.reports_dir, f"{base_name}_to_json_{timestamp}.json")
+
+        with open(output_path, 'w', encoding='utf-8') as f:
+            json.dump(json_data, f, indent=2, ensure_ascii=False)
+
+        saved_file = output_path
+
+    return {
+        "success": True,
+        "data": json_data,
+        "source_file": markdown_path,
+        "model_used": settings.model_qwen,
+        "saved_file": saved_file
     }
 
 
