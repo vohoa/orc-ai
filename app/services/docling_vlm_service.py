@@ -35,6 +35,7 @@ EXPECTED_SCHEMA = {
 # ──────────────────────────────────────────────
 
 MARKDOWN_EXTRACTION_PROMPT = """You are a data extraction system. Below is the Markdown representation of ONE PAGE from a PDF document.
+The table has been pre-processed into a flat format with columns: 出荷地, 品名, 期間, 単価.
 
 DOCUMENT PAGE (Markdown format):
 {markdown}
@@ -46,8 +47,8 @@ OUTPUT FORMAT (JSON only, no explanation):
   "supplier": "supplier/sender company name or null if not found on this page",
   "items": [
     {{
-      "location": "出荷地 name",
-      "product_name": "product name (ハイオク, レギュラー, 灯油, 軽油, A重油, LSA, etc.)",
+      "location": "出荷地 value",
+      "product_name": "品名 value",
       "period_from": "YYYY-MM-DD",
       "period_to": "YYYY-MM-DD",
       "unit_price": 123.4
@@ -57,16 +58,13 @@ OUTPUT FORMAT (JSON only, no explanation):
 
 RULES:
 - Extract the supplier/sender name (会社名, 送信者) as "supplier" if visible on this page
-- Create ONE item for EACH unique combination of location + product + price period
-- "location": the 出荷地 or delivery location name
-- "product_name": fuel type (ハイオク, レギュラー, 灯油, 軽油, A重油, LSA, etc.)
-- "period_from" and "period_to": date range in YYYY-MM-DD format. Use the year from the document context
-- "unit_price": numeric value only (not string), e.g. 145.1
-- If a table has multiple date columns (e.g. 5/1-2, 5/3-7), create SEPARATE items for each date range
-- If a cell is empty or has no price, SKIP that item
-- Keep Japanese text exactly as shown
+- Create ONE item for EACH row in the table that has a 単価 value
+- "location": copy the 出荷地 value exactly as shown
+- "product_name": copy the 品名 value exactly as shown (ハイオク, レギュラー, 灯油, 軽油, A重油, ＬＳＡ, etc.)
+- "period_from" and "period_to": convert the 期間 column (e.g. "5/1-2") to YYYY-MM-DD format using the year from document context. Example: "5/1-2" → period_from: "2025-05-01", period_to: "2025-05-02"
+- "unit_price": the 単価 value as a number (not string), e.g. 145.1
+- Keep Japanese text exactly as shown — do NOT convert to simplified Chinese
 - If no price data exists on this page, return: {{"supplier": null, "items": []}}
-- You MUST return valid JSON even if the page has no data
 - Return ONLY valid JSON, no explanation
 
 JSON output:"""
@@ -376,6 +374,7 @@ async def process_pdf_docling_full(
         convert_pdf_with_docling,
         export_pages_as_markdown,
     )
+    from app.services.markdown_preprocessor import flatten_markdown_tables
     from app.api.schemas import ProcessingResponse, ProcessingMetadata, ProcessingStatus
 
     if model is None:
@@ -399,21 +398,6 @@ async def process_pdf_docling_full(
         for page_no, md in pages:
             print(f"[Docling-Full]   Page {page_no}: {len(md)} chars")
 
-        # Save per-page markdown files for inspection
-        saved_md_files = []
-        if save_base_name and pages:
-            import os
-            os.makedirs(settings.reports_dir, exist_ok=True)
-            for page_no, md in pages:
-                md_path = os.path.join(
-                    settings.reports_dir,
-                    f"{save_base_name}_page{page_no}.md"
-                )
-                with open(md_path, 'w', encoding='utf-8') as f:
-                    f.write(f"# Page {page_no}\n\n{md}")
-                saved_md_files.append(md_path)
-                print(f"[Docling-Full]   Saved: {md_path}")
-
         if not pages:
             return ProcessingResponse(
                 status=ProcessingStatus.ERROR,
@@ -429,17 +413,34 @@ async def process_pdf_docling_full(
         merged_items = []
         page_results = []
         errors = []
+        saved_md_files = []
 
         for page_no, page_md in pages:
+            # Pre-process: flatten multi-column tables into simple flat tables
+            flat_md = flatten_markdown_tables(page_md)
             print(f"[Docling-Full]   Processing page {page_no}/{len(pages)} with {model}...")
+            print(f"[Docling-Full]   Original: {len(page_md)} chars → Flat: {len(flat_md)} chars")
+
+            # Save flattened markdown for inspection
+            if save_base_name:
+                import os
+                os.makedirs(settings.reports_dir, exist_ok=True)
+                md_path = os.path.join(
+                    settings.reports_dir,
+                    f"{save_base_name}_page{page_no}.md"
+                )
+                with open(md_path, 'w', encoding='utf-8') as f:
+                    f.write(f"# Page {page_no}\n\n{flat_md}")
+                saved_md_files.append(md_path)
+                print(f"[Docling-Full]   Saved: {md_path}")
 
             # First attempt with primary model
-            page_result = await process_markdown_with_vlm(page_md, model=model)
+            page_result = await process_markdown_with_vlm(flat_md, model=model)
 
             # Retry with stronger model if first attempt failed
             if not page_result["success"] and retry_model and retry_model != model:
                 print(f"[Docling-Full]   Page {page_no} failed, retrying with {retry_model}...")
-                page_result = await process_markdown_with_vlm(page_md, model=retry_model)
+                page_result = await process_markdown_with_vlm(flat_md, model=retry_model)
                 if page_result["success"]:
                     print(f"[Docling-Full]   Page {page_no} succeeded with retry model!")
 
