@@ -15,7 +15,7 @@ class Settings(BaseSettings):
     # Model names
     model_qwen: str = "qwen3-vl:latest"  # Qwen3-VL for table/OCR extraction
     model_deepseek_ocr: str = "deepseek-ocr:3b"  # DeepSeek-OCR for text extraction
-    model_text: str = "qwen2.5:7b"  # Text-only model for normalization
+    model_text: str = "qwen2.5:3b"  # Text-only model for normalization qwen2.5:3b
     
     # Processing settings
     request_timeout: int = 600  # 10 minutes for large models via remote server

@@ -60,6 +60,12 @@ def export_pages_as_markdown(doc) -> list:
     Iterates through document items, groups by page number,
     and builds markdown for each page individually.
 
+    Item types (from docling_core.types.doc.document):
+    - TableItem: has export_to_markdown() → proper markdown table
+    - SectionHeaderItem: section/title headers → ## prefix
+    - TextItem: regular text → use .text directly
+    - PictureItem: images → skip (no text content)
+
     Args:
         doc: DoclingDocument object from convert_pdf_with_docling()
 
@@ -67,35 +73,37 @@ def export_pages_as_markdown(doc) -> list:
         List of tuples: [(page_no, markdown_string), ...]
     """
     from collections import defaultdict
+    from docling_core.types.doc.document import TableItem, SectionHeaderItem, TextItem
 
     page_contents = defaultdict(list)
 
     for item, _level in doc.iterate_items():
         # Determine which page this item belongs to
-        page_no = 1  # default fallback
         if hasattr(item, 'prov') and item.prov:
             page_no = item.prov[0].page_no
+        else:
+            continue  # skip items without page info
 
-        # Export item content
         md_text = None
 
-        # Tables → use export_to_markdown() for proper table format
-        if hasattr(item, 'export_to_markdown'):
+        if isinstance(item, TableItem):
+            # Tables → export_to_markdown() for proper | col | format
             try:
                 md_text = item.export_to_markdown()
             except Exception:
                 pass
 
-        # Text items → use .text
-        if not md_text and hasattr(item, 'text') and item.text:
-            label = getattr(item, 'label', 'text')
-            text = item.text.strip()
+        elif isinstance(item, SectionHeaderItem):
+            # Section headers → ## prefix
+            text = item.text.strip() if item.text else None
             if text:
-                # Add header formatting for section headers
-                if label in ('section_header', 'title'):
-                    md_text = f"## {text}"
-                else:
-                    md_text = text
+                md_text = f"## {text}"
+
+        elif isinstance(item, TextItem):
+            # Regular text → use .text directly
+            text = item.text.strip() if item.text else None
+            if text:
+                md_text = text
 
         if md_text:
             page_contents[page_no].append(md_text)

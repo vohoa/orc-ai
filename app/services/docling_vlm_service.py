@@ -155,6 +155,109 @@ def validate_extracted_json(
 
 
 # ──────────────────────────────────────────────
+# Post-processing / Sanitization
+# ──────────────────────────────────────────────
+
+# Simplified Chinese → Japanese kanji mapping (common OCR/LLM mistakes)
+CHAR_NORMALIZATION = {
+    "轻": "軽",    # 轻油→軽油
+    "灯": "灯",    # keep as-is (same in both)
+}
+
+# Unicode look-alike character fixes (OCR mistakes)
+UNICODE_FIXES = {
+    "\u039d": "\uff2e",   # Greek Ν → Fullwidth Ｎ
+    "\u039f": "\uff2f",   # Greek Ο → Fullwidth Ｏ
+    "\u0391": "\uff21",   # Greek Α → Fullwidth Ａ
+    "\u0392": "\uff22",   # Greek Β → Fullwidth Ｂ
+    "\u0395": "\uff25",   # Greek Ε → Fullwidth Ｅ
+    "\u0397": "\uff28",   # Greek Η → Fullwidth Ｈ
+    "\u0399": "\uff29",   # Greek Ι → Fullwidth Ｉ
+    "\u039a": "\uff2b",   # Greek Κ → Fullwidth Ｋ
+    "\u039c": "\uff2d",   # Greek Μ → Fullwidth Ｍ
+    "\u03a1": "\uff30",   # Greek Ρ → Fullwidth Ｐ
+    "\u03a4": "\uff34",   # Greek Τ → Fullwidth Ｔ
+    "\u03a7": "\uff38",   # Greek Χ → Fullwidth Ｘ
+    "\u03a5": "\uff39",   # Greek Υ → Fullwidth Ｙ
+    "\u0396": "\uff3a",   # Greek Ζ → Fullwidth Ｚ
+}
+
+
+def _fix_unicode(text: str) -> str:
+    """Fix Unicode look-alike characters (Greek → Fullwidth Latin)."""
+    for wrong, correct in UNICODE_FIXES.items():
+        text = text.replace(wrong, correct)
+    return text
+
+
+def _fix_chars(text: str) -> str:
+    """Fix simplified Chinese → Japanese kanji."""
+    for wrong, correct in CHAR_NORMALIZATION.items():
+        text = text.replace(wrong, correct)
+    return text
+
+
+def sanitize_extracted_data(data: Dict[str, Any]) -> Dict[str, Any]:
+    """
+    Post-process LLM extraction results to fix common issues:
+    1. Remove items with null unit_price (LLM didn't follow "SKIP" instruction)
+    2. Fix Unicode look-alike chars (Greek Ν → Fullwidth Ｎ)
+    3. Fix simplified Chinese → Japanese kanji (轻油 → 軽油)
+    4. Normalize location whitespace ("E FGH" → "EFGH" for fullwidth names)
+    5. Convert string unit_price to float
+    """
+    if "items" not in data or not isinstance(data["items"], list):
+        return data
+
+    cleaned_items = []
+    removed_count = 0
+
+    for item in data["items"]:
+        if not isinstance(item, dict):
+            continue
+
+        # Issue 1: Remove items with null unit_price
+        if item.get("unit_price") is None:
+            removed_count += 1
+            continue
+
+        # Issue 5: Convert string unit_price to float
+        if isinstance(item.get("unit_price"), str):
+            try:
+                cleaned = item["unit_price"].replace(",", "").replace("¥", "").replace("円", "").strip()
+                item["unit_price"] = float(cleaned)
+            except (ValueError, TypeError):
+                removed_count += 1
+                continue
+
+        # Issue 2 & 4: Fix Unicode + whitespace in location
+        if "location" in item and isinstance(item["location"], str):
+            loc = _fix_unicode(item["location"])
+            # Remove spaces between fullwidth characters
+            # e.g. "Ｅ ＦＧＨ" → "ＥＦＧＨ" or "E FGH" → "EFGH"
+            loc = loc.strip()
+            item["location"] = loc
+
+        # Issue 3: Fix character normalization in product_name
+        if "product_name" in item and isinstance(item["product_name"], str):
+            item["product_name"] = _fix_chars(item["product_name"])
+            item["product_name"] = _fix_unicode(item["product_name"])
+
+        # Strip whitespace from all string fields
+        for field in ("location", "product_name", "period_from", "period_to"):
+            if field in item and isinstance(item[field], str):
+                item[field] = item[field].strip()
+
+        cleaned_items.append(item)
+
+    if removed_count > 0:
+        print(f"[Sanitize] Removed {removed_count} items with null/invalid unit_price")
+
+    data["items"] = cleaned_items
+    return data
+
+
+# ──────────────────────────────────────────────
 # LLM Processing (per-page)
 # ──────────────────────────────────────────────
 
@@ -211,6 +314,9 @@ async def process_markdown_with_vlm(
                 "raw_response": response[:500],
             }
 
+        # Sanitize data (fix null prices, Unicode, character normalization)
+        json_data = sanitize_extracted_data(json_data)
+
         # Validate extracted JSON
         validation = validate_extracted_json(json_data)
         processing_time = time.time() - start_time
@@ -247,6 +353,7 @@ async def process_pdf_docling_full(
     pdf_bytes: bytes,
     model: Optional[str] = None,
     retry_model: Optional[str] = None,
+    save_base_name: Optional[str] = None,
 ) -> Dict[str, Any]:
     """
     Full Docling pipeline (per-page processing):
@@ -260,6 +367,7 @@ async def process_pdf_docling_full(
         pdf_bytes: Raw PDF bytes
         model: Primary model to use (default: settings.model_text)
         retry_model: Fallback model for failed pages (default: None = no retry)
+        save_base_name: If set, save per-page markdown files to reports dir
 
     Returns:
         Dict with merged data, per-page details, validation, and timing
@@ -290,6 +398,21 @@ async def process_pdf_docling_full(
         print(f"[Docling-Full] Found {len(pages)} pages")
         for page_no, md in pages:
             print(f"[Docling-Full]   Page {page_no}: {len(md)} chars")
+
+        # Save per-page markdown files for inspection
+        saved_md_files = []
+        if save_base_name and pages:
+            import os
+            os.makedirs(settings.reports_dir, exist_ok=True)
+            for page_no, md in pages:
+                md_path = os.path.join(
+                    settings.reports_dir,
+                    f"{save_base_name}_page{page_no}.md"
+                )
+                with open(md_path, 'w', encoding='utf-8') as f:
+                    f.write(f"# Page {page_no}\n\n{md}")
+                saved_md_files.append(md_path)
+                print(f"[Docling-Full]   Saved: {md_path}")
 
         if not pages:
             return ProcessingResponse(

@@ -1175,12 +1175,17 @@ async def process_with_docling(
     pdf_bytes = await file.read()
     filename = file.filename
     base_name = filename.rsplit('.', 1)[0] if filename else "result"
+    timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+
+    # Build save_base_name for per-page markdown files
+    md_base_name = f"{base_name}_docling_{timestamp}" if save else None
 
     # Run full Docling pipeline
     result = await process_pdf_docling_full(
         pdf_bytes,
         model=model,
         retry_model=retry_model,
+        save_base_name=md_base_name,
     )
     result_dict = result.model_dump() if hasattr(result, 'model_dump') else result.dict()
 
@@ -1188,7 +1193,6 @@ async def process_with_docling(
     saved_file = None
     if save:
         os.makedirs(settings.reports_dir, exist_ok=True)
-        timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
         output_path = os.path.join(settings.reports_dir, f"{base_name}_docling_full_{timestamp}.json")
 
         with open(output_path, 'w', encoding='utf-8') as f:
