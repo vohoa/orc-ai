@@ -1,6 +1,6 @@
 """
 OCR AI - Docling VLM Service
-Step 3: VLM receives DocTags/text → returns structured JSON → validate
+Step 3: LLM receives per-page Markdown → returns structured JSON → validate
 """
 import time
 from typing import Dict, Any, List, Optional, Tuple, Union
@@ -31,23 +31,23 @@ EXPECTED_SCHEMA = {
 
 
 # ──────────────────────────────────────────────
-# Prompt template for VLM / text LLM
+# Prompt template
 # ──────────────────────────────────────────────
 
-MARKDOWN_EXTRACTION_PROMPT = """You are a data extraction system. Below is the Markdown representation of a PDF document, which preserves layout, tables, and reading order.
+MARKDOWN_EXTRACTION_PROMPT = """You are a data extraction system. Below is the Markdown representation of ONE PAGE from a PDF document.
 
-DOCUMENT (Markdown format):
+DOCUMENT PAGE (Markdown format):
 {markdown}
 
-TASK: Extract fuel price data from this document into structured JSON.
+TASK: Extract ALL fuel price data from this page into structured JSON.
 
 OUTPUT FORMAT (JSON only, no explanation):
 {{
-  "supplier": "supplier/sender company name",
+  "supplier": "supplier/sender company name or null if not found on this page",
   "items": [
     {{
       "location": "出荷地 name",
-      "product_name": "product name (ハイオク, レギュラー, 灯油, 軽油, etc.)",
+      "product_name": "product name (ハイオク, レギュラー, 灯油, 軽油, A重油, LSA, etc.)",
       "period_from": "YYYY-MM-DD",
       "period_to": "YYYY-MM-DD",
       "unit_price": 123.4
@@ -56,13 +56,17 @@ OUTPUT FORMAT (JSON only, no explanation):
 }}
 
 RULES:
-- Extract the supplier/sender name (会社名, 送信者) as "supplier"
+- Extract the supplier/sender name (会社名, 送信者) as "supplier" if visible on this page
 - Create ONE item for EACH unique combination of location + product + price period
 - "location": the 出荷地 or delivery location name
-- "product_name": fuel type (ハイオク, レギュラー, 灯油, 軽油, etc.)
-- "period_from" and "period_to": date range in YYYY-MM-DD format
+- "product_name": fuel type (ハイオク, レギュラー, 灯油, 軽油, A重油, LSA, etc.)
+- "period_from" and "period_to": date range in YYYY-MM-DD format. Use the year from the document context
 - "unit_price": numeric value only (not string), e.g. 145.1
+- If a table has multiple date columns (e.g. 5/1-2, 5/3-7), create SEPARATE items for each date range
+- If a cell is empty or has no price, SKIP that item
 - Keep Japanese text exactly as shown
+- If no price data exists on this page, return: {{"supplier": null, "items": []}}
+- You MUST return valid JSON even if the page has no data
 - Return ONLY valid JSON, no explanation
 
 JSON output:"""
@@ -151,7 +155,7 @@ def validate_extracted_json(
 
 
 # ──────────────────────────────────────────────
-# VLM Processing
+# LLM Processing (per-page)
 # ──────────────────────────────────────────────
 
 async def process_markdown_with_vlm(
@@ -159,10 +163,10 @@ async def process_markdown_with_vlm(
     model: Optional[str] = None,
 ) -> Dict[str, Any]:
     """
-    Step 3: Send Markdown to text LLM → get JSON → validate.
+    Send one page's Markdown to LLM → get JSON → validate.
 
     Args:
-        markdown: Markdown string from Docling export
+        markdown: Markdown string from one page
         model: Model name to use. Defaults to settings.model_text
 
     Returns:
@@ -174,7 +178,7 @@ async def process_markdown_with_vlm(
     start_time = time.time()
 
     # Truncate extremely long Markdown to avoid context overflow
-    max_chars = 30_000
+    max_chars = 15_000
     if len(markdown) > max_chars:
         print(f"[Docling-VLM] Markdown truncated from {len(markdown)} to {max_chars} chars")
         markdown = markdown[:max_chars] + "\n... [truncated]"
@@ -239,16 +243,23 @@ async def process_markdown_with_vlm(
 # Full Pipeline (Step 1 + 2 + 3) — Per-Page
 # ──────────────────────────────────────────────
 
-async def process_pdf_docling_full(pdf_bytes: bytes) -> Dict[str, Any]:
+async def process_pdf_docling_full(
+    pdf_bytes: bytes,
+    model: Optional[str] = None,
+    retry_model: Optional[str] = None,
+) -> Dict[str, Any]:
     """
     Full Docling pipeline (per-page processing):
     1. Docling converts PDF → DoclingDocument
     2. Export per-page markdown
     3. Send each page's markdown to LLM → get JSON → validate
-    4. Merge results from all pages
+    4. If page fails and retry_model is set, retry with stronger model
+    5. Merge results from all pages
 
     Args:
         pdf_bytes: Raw PDF bytes
+        model: Primary model to use (default: settings.model_text)
+        retry_model: Fallback model for failed pages (default: None = no retry)
 
     Returns:
         Dict with merged data, per-page details, validation, and timing
@@ -258,6 +269,9 @@ async def process_pdf_docling_full(pdf_bytes: bytes) -> Dict[str, Any]:
         export_pages_as_markdown,
     )
     from app.api.schemas import ProcessingResponse, ProcessingMetadata, ProcessingStatus
+
+    if model is None:
+        model = settings.model_text
 
     start_time = time.time()
 
@@ -284,36 +298,58 @@ async def process_pdf_docling_full(pdf_bytes: bytes) -> Dict[str, Any]:
             )
 
         # Step 3: Process each page with LLM
-        print("[Docling-Full] Step 3: Processing pages with LLM...")
+        print(f"[Docling-Full] Step 3: Processing pages with {model}...")
+        if retry_model:
+            print(f"[Docling-Full]   Retry model: {retry_model}")
+
         merged_supplier = None
         merged_items = []
         page_results = []
         errors = []
 
         for page_no, page_md in pages:
-            print(f"[Docling-Full]   Processing page {page_no}/{len(pages)}...")
+            print(f"[Docling-Full]   Processing page {page_no}/{len(pages)} with {model}...")
 
-            page_result = await process_markdown_with_vlm(page_md)
+            # First attempt with primary model
+            page_result = await process_markdown_with_vlm(page_md, model=model)
+
+            # Retry with stronger model if first attempt failed
+            if not page_result["success"] and retry_model and retry_model != model:
+                print(f"[Docling-Full]   Page {page_no} failed, retrying with {retry_model}...")
+                page_result = await process_markdown_with_vlm(page_md, model=retry_model)
+                if page_result["success"]:
+                    print(f"[Docling-Full]   Page {page_no} succeeded with retry model!")
 
             if page_result["success"] and page_result.get("data"):
                 data = page_result["data"]
+
+                # Skip pages with empty items (no data on this page)
+                if not data.get("items"):
+                    print(f"[Docling-Full]   Page {page_no}: no items found (empty page)")
+                    page_results.append({
+                        "page": page_no,
+                        "success": True,
+                        "items_count": 0,
+                        "processing_time": page_result.get("processing_time_seconds"),
+                        "model_used": page_result.get("model_used"),
+                        "note": "No price data on this page",
+                    })
+                    continue
 
                 # Merge supplier (take first non-null)
                 if not merged_supplier and data.get("supplier"):
                     merged_supplier = data["supplier"]
 
                 # Merge items
-                if data.get("items"):
-                    merged_items.extend(data["items"])
-                    print(f"[Docling-Full]   Page {page_no}: extracted {len(data['items'])} items")
-                else:
-                    print(f"[Docling-Full]   Page {page_no}: no items found")
+                merged_items.extend(data["items"])
+                print(f"[Docling-Full]   Page {page_no}: extracted {len(data['items'])} items")
 
                 page_results.append({
                     "page": page_no,
                     "success": True,
-                    "items_count": len(data.get("items", [])),
+                    "items_count": len(data["items"]),
                     "processing_time": page_result.get("processing_time_seconds"),
+                    "model_used": page_result.get("model_used"),
                 })
             else:
                 error_msg = page_result.get("error", "Unknown error")
@@ -349,7 +385,7 @@ async def process_pdf_docling_full(pdf_bytes: bytes) -> Dict[str, Any]:
                     "page_results": page_results,
                 },
                 metadata=ProcessingMetadata(
-                    model_used=settings.model_text,
+                    model_used=model,
                     processing_time_seconds=round(total_time, 2),
                     pages_processed=len(pages),
                     pdf_dpi=0,

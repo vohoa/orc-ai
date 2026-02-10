@@ -1141,19 +1141,25 @@ async def process_docling_export(
 @router.post("/process/docling")
 async def process_with_docling(
     file: UploadFile = File(...),
-    save: bool = True
+    save: bool = True,
+    model: str = None,
+    retry_model: str = None,
 ):
     """
-    Full Docling Pipeline (Step 1 + 2 + 3).
+    Full Docling Pipeline (Step 1 + 2 + 3) — Per-Page.
 
     Pipeline:
     1. Docling converts PDF → DoclingDocument (layout, tables, OCR)
-    2. Export to DocTags format
-    3. VLM processes DocTags → structured JSON → validate
+    2. Export per-page markdown
+    3. Send each page's markdown to LLM → structured JSON → validate
+    4. If page fails and retry_model is set, retry with stronger model
+    5. Merge results from all pages
 
     Args:
         file: PDF file to process
         save: If True, save result to file (default: True)
+        model: Primary LLM model (default: qwen2.5:3b)
+        retry_model: Fallback model for failed pages (e.g. qwen3-vl:latest)
 
     Returns:
         Extracted and validated fuel price data
@@ -1171,7 +1177,11 @@ async def process_with_docling(
     base_name = filename.rsplit('.', 1)[0] if filename else "result"
 
     # Run full Docling pipeline
-    result = await process_pdf_docling_full(pdf_bytes)
+    result = await process_pdf_docling_full(
+        pdf_bytes,
+        model=model,
+        retry_model=retry_model,
+    )
     result_dict = result.model_dump() if hasattr(result, 'model_dump') else result.dict()
 
     # Save result if requested
@@ -1193,3 +1203,4 @@ async def process_with_docling(
         "saved_file": saved_file,
         "error": result_dict.get('error')
     }
+
