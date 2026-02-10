@@ -256,3 +256,136 @@ def flatten_markdown_tables(markdown: str) -> str:
             result_parts.append(flattened)
 
     return '\n'.join(result_parts)
+
+
+# ──────────────────────────────────────────────
+# Direct Table → JSON Parser (no LLM needed)
+# ──────────────────────────────────────────────
+
+# Pattern to find year in text: "2025年" or "YYYY年M月" etc.
+YEAR_PATTERN = re.compile(r'(20\d{2})\s*年')
+# Pattern to find date like "2025年5月7日"
+FULL_DATE_PATTERN = re.compile(r'(20\d{2})\s*年\s*(\d{1,2})\s*月\s*(\d{1,2})\s*日')
+
+
+def _parse_period(period_str: str, year: int) -> Tuple[str, str]:
+    """
+    Convert period string like "5/1-2" to (period_from, period_to) in YYYY-MM-DD.
+
+    Examples:
+        "5/1-2"  → ("2025-05-01", "2025-05-02")
+        "5/3-7"  → ("2025-05-03", "2025-05-07")
+        "12/1-15" → ("2025-12-01", "2025-12-15")
+        "5/1"    → ("2025-05-01", "2025-05-01")
+    """
+    period_str = period_str.strip()
+    m = re.match(r'^(\d{1,2})/(\d{1,2})(?:-(\d{1,2}))?$', period_str)
+    if not m:
+        return (period_str, period_str)
+
+    month = int(m.group(1))
+    day_from = int(m.group(2))
+    day_to = int(m.group(3)) if m.group(3) else day_from
+
+    return (
+        f"{year}-{month:02d}-{day_from:02d}",
+        f"{year}-{month:02d}-{day_to:02d}",
+    )
+
+
+def extract_metadata_from_text(markdown: str) -> dict:
+    """
+    Extract supplier name and year from non-table text in the markdown.
+
+    Returns:
+        {"supplier": str or None, "year": int}
+    """
+    # Extract year
+    year_match = YEAR_PATTERN.search(markdown)
+    year = int(year_match.group(1)) if year_match else 2025  # fallback
+
+    # Extract supplier: look for patterns like "○○ 株式会社" or "△△ 商事"
+    supplier = None
+    lines = markdown.split('\n')
+    for line in lines:
+        line = line.strip()
+        # Skip table lines, headers, empty lines
+        if not line or line.startswith('|') or line.startswith('#'):
+            continue
+        # Look for company-related keywords
+        if any(kw in line for kw in ['株式会社', '商事', '石油', '有限会社', '合同会社']):
+            # Take the first match as supplier
+            if not supplier:
+                supplier = line
+                break
+
+    return {"supplier": supplier, "year": year}
+
+
+def parse_flat_table_to_items(
+    flat_markdown: str,
+    year: Optional[int] = None,
+) -> List[dict]:
+    """
+    Parse a flattened markdown table directly into JSON items.
+    No LLM needed — pure string parsing.
+
+    The flat table format is:
+    | 出荷地 | 品名 | 期間 | 単価 |
+    |-------|-----|------|------|
+    | ABCD | 灯油 | 5/1-2 | 89.0 |
+
+    Args:
+        flat_markdown: Flattened markdown string (one page)
+        year: Year for date conversion (default: detect from text or 2025)
+
+    Returns:
+        List of item dicts with location, product_name, period_from, period_to, unit_price
+    """
+    if year is None:
+        meta = extract_metadata_from_text(flat_markdown)
+        year = meta["year"]
+
+    items = []
+    for line in flat_markdown.split('\n'):
+        line = line.strip()
+        if not line.startswith('|'):
+            continue
+
+        cells = _parse_table_row(line)
+        if len(cells) < 4:
+            continue
+
+        location = cells[0].strip()
+        product = cells[1].strip()
+        period = cells[2].strip()
+        price_str = cells[3].strip()
+
+        # Skip header/separator rows
+        if location in ('出荷地', '') and product in ('品名', ''):
+            continue
+        if not price_str or '---' in price_str:
+            continue
+
+        # Skip header keywords
+        if location in HEADER_KEYWORDS or product in HEADER_KEYWORDS:
+            continue
+
+        # Parse price
+        try:
+            price = float(price_str.replace(',', ''))
+        except ValueError:
+            continue
+
+        # Parse period
+        period_from, period_to = _parse_period(period, year)
+
+        items.append({
+            "location": location,
+            "product_name": product,
+            "period_from": period_from,
+            "period_to": period_to,
+            "unit_price": price,
+        })
+
+    return items

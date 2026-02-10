@@ -374,7 +374,11 @@ async def process_pdf_docling_full(
         convert_pdf_with_docling,
         export_pages_as_markdown,
     )
-    from app.services.markdown_preprocessor import flatten_markdown_tables
+    from app.services.markdown_preprocessor import (
+        flatten_markdown_tables,
+        parse_flat_table_to_items,
+        extract_metadata_from_text,
+    )
     from app.api.schemas import ProcessingResponse, ProcessingMetadata, ProcessingStatus
 
     if model is None:
@@ -404,22 +408,27 @@ async def process_pdf_docling_full(
                 error="No content found in PDF",
             )
 
-        # Step 3: Process each page with LLM
-        print(f"[Docling-Full] Step 3: Processing pages with {model}...")
-        if retry_model:
-            print(f"[Docling-Full]   Retry model: {retry_model}")
+        # Step 3: Flatten tables + direct parse (no LLM needed!)
+        print("[Docling-Full] Step 3: Flattening tables and direct parsing...")
 
         merged_supplier = None
         merged_items = []
         page_results = []
-        errors = []
         saved_md_files = []
+        detected_year = None
+
+        # First pass: detect year from all pages' text
+        all_text = '\n'.join(md for _, md in pages)
+        meta = extract_metadata_from_text(all_text)
+        detected_year = meta["year"]
+        merged_supplier = meta["supplier"]
+        print(f"[Docling-Full]   Detected year: {detected_year}")
+        print(f"[Docling-Full]   Detected supplier: {merged_supplier}")
 
         for page_no, page_md in pages:
             # Pre-process: flatten multi-column tables into simple flat tables
             flat_md = flatten_markdown_tables(page_md)
-            print(f"[Docling-Full]   Processing page {page_no}/{len(pages)} with {model}...")
-            print(f"[Docling-Full]   Original: {len(page_md)} chars → Flat: {len(flat_md)} chars")
+            print(f"[Docling-Full]   Page {page_no}: {len(page_md)} chars → Flat: {len(flat_md)} chars")
 
             # Save flattened markdown for inspection
             if save_base_name:
@@ -434,55 +443,26 @@ async def process_pdf_docling_full(
                 saved_md_files.append(md_path)
                 print(f"[Docling-Full]   Saved: {md_path}")
 
-            # First attempt with primary model
-            page_result = await process_markdown_with_vlm(flat_md, model=model)
+            # Direct parse: flat table → JSON items (no LLM!)
+            page_items = parse_flat_table_to_items(flat_md, year=detected_year)
 
-            # Retry with stronger model if first attempt failed
-            if not page_result["success"] and retry_model and retry_model != model:
-                print(f"[Docling-Full]   Page {page_no} failed, retrying with {retry_model}...")
-                page_result = await process_markdown_with_vlm(flat_md, model=retry_model)
-                if page_result["success"]:
-                    print(f"[Docling-Full]   Page {page_no} succeeded with retry model!")
-
-            if page_result["success"] and page_result.get("data"):
-                data = page_result["data"]
-
-                # Skip pages with empty items (no data on this page)
-                if not data.get("items"):
-                    print(f"[Docling-Full]   Page {page_no}: no items found (empty page)")
-                    page_results.append({
-                        "page": page_no,
-                        "success": True,
-                        "items_count": 0,
-                        "processing_time": page_result.get("processing_time_seconds"),
-                        "model_used": page_result.get("model_used"),
-                        "note": "No price data on this page",
-                    })
-                    continue
-
-                # Merge supplier (take first non-null)
-                if not merged_supplier and data.get("supplier"):
-                    merged_supplier = data["supplier"]
-
-                # Merge items
-                merged_items.extend(data["items"])
-                print(f"[Docling-Full]   Page {page_no}: extracted {len(data['items'])} items")
-
+            if page_items:
+                merged_items.extend(page_items)
+                print(f"[Docling-Full]   Page {page_no}: extracted {len(page_items)} items (direct parse)")
                 page_results.append({
                     "page": page_no,
                     "success": True,
-                    "items_count": len(data["items"]),
-                    "processing_time": page_result.get("processing_time_seconds"),
-                    "model_used": page_result.get("model_used"),
+                    "items_count": len(page_items),
+                    "method": "direct_parse",
                 })
             else:
-                error_msg = page_result.get("error", "Unknown error")
-                print(f"[Docling-Full]   Page {page_no} failed: {error_msg}")
-                errors.append({"page": page_no, "error": error_msg})
+                print(f"[Docling-Full]   Page {page_no}: no price data found")
                 page_results.append({
                     "page": page_no,
-                    "success": False,
-                    "error": error_msg,
+                    "success": True,
+                    "items_count": 0,
+                    "method": "direct_parse",
+                    "note": "No price data on this page",
                 })
 
         total_time = time.time() - start_time
@@ -518,7 +498,7 @@ async def process_pdf_docling_full(
         else:
             return ProcessingResponse(
                 status=ProcessingStatus.ERROR,
-                error=f"No data extracted from any page. Errors: {errors}",
+                error="No data extracted from any page",
             )
 
     except Exception as e:
