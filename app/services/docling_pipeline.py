@@ -23,18 +23,9 @@ async def process_pdf_with_pattern(
     """
     Process PDF using a specific pattern (no auto-detection).
 
-    Args:
-        pdf_bytes: Raw PDF file bytes
-        pattern_name: Name of the pattern to use (e.g., "pattern1")
-        save_base_name: Base name for saving per-page .md files
-
-    Returns:
-        ProcessingResponse
+    If the pattern has needs_raw_pdf=True, it handles its own OCR
+    (e.g., VLM-based). Otherwise, Docling is used for OCR first.
     """
-    from app.services.docling_service import (
-        convert_pdf_with_docling,
-        export_pages_as_markdown,
-    )
     from app.services.patterns import get_pattern
     from app.services.docling_vlm_service import validate_extracted_json
     from app.api.schemas import ProcessingResponse, ProcessingMetadata, ProcessingStatus
@@ -49,27 +40,49 @@ async def process_pdf_with_pattern(
     start_time = time.time()
 
     try:
-        # Step 1: Docling OCR
-        print(f"[Pipeline:{pattern_name}] Step 1: Converting PDF...")
-        doc = convert_pdf_with_docling(pdf_bytes)
-        print(f"[Pipeline:{pattern_name}] Step 1 done in {time.time() - start_time:.2f}s")
+        if pattern.needs_raw_pdf:
+            # Pattern handles its own OCR (e.g., VLM pipeline)
+            print(f"[Pipeline:{pattern_name}] Using pattern's own OCR pipeline...")
+            result = await pattern.extract_from_pdf_async(pdf_bytes)
 
-        # Step 2: Per-page markdown
-        print(f"[Pipeline:{pattern_name}] Step 2: Exporting markdown...")
-        pages = export_pages_as_markdown(doc)
-        print(f"[Pipeline:{pattern_name}] Found {len(pages)} pages")
+            # Save markdown files if requested
+            if save_base_name and result.get("flattened_pages"):
+                os.makedirs(settings.reports_dir, exist_ok=True)
+                for page_no, md in result["flattened_pages"]:
+                    md_path = os.path.join(
+                        settings.reports_dir,
+                        f"{save_base_name}_page{page_no}.md"
+                    )
+                    with open(md_path, 'w', encoding='utf-8') as f:
+                        f.write(f"# Page {page_no}\n\n{md}")
+                    print(f"[Pipeline:{pattern_name}]   Saved: {md_path}")
 
-        if not pages:
-            return ProcessingResponse(
-                status=ProcessingStatus.ERROR,
-                error="No content found in PDF",
+            pages_count = len(result.get("flattened_pages", result.get("page_results", [])))
+        else:
+            # Standard flow: Docling OCR → pattern extract
+            from app.services.docling_service import (
+                convert_pdf_with_docling,
+                export_pages_as_markdown,
             )
 
-        # Step 3: Extract with forced pattern
-        print(f"[Pipeline:{pattern_name}] Step 3: Extracting with {pattern_name}...")
-        result = _extract_with_pattern(pattern, pages, save_base_name)
+            print(f"[Pipeline:{pattern_name}] Step 1: Docling OCR...")
+            doc = convert_pdf_with_docling(pdf_bytes)
+            print(f"[Pipeline:{pattern_name}] Step 1 done in {time.time() - start_time:.2f}s")
 
-        # Step 4: Validate & return
+            print(f"[Pipeline:{pattern_name}] Step 2: Exporting markdown...")
+            pages = export_pages_as_markdown(doc)
+            print(f"[Pipeline:{pattern_name}] Found {len(pages)} pages")
+
+            if not pages:
+                return ProcessingResponse(
+                    status=ProcessingStatus.ERROR,
+                    error="No content found in PDF",
+                )
+
+            result = await _extract_with_pattern(pattern, pages, save_base_name)
+            pages_count = len(pages)
+
+        # Validate & return
         total_time = time.time() - start_time
         merged_data = {
             "supplier": result["supplier"],
@@ -90,7 +103,7 @@ async def process_pdf_with_pattern(
                 metadata=ProcessingMetadata(
                     model_used=pattern_name,
                     processing_time_seconds=round(total_time, 2),
-                    pages_processed=len(pages),
+                    pages_processed=pages_count,
                     pdf_dpi=0,
                 ),
             )
@@ -108,6 +121,7 @@ async def process_pdf_with_pattern(
             status=ProcessingStatus.ERROR,
             error=f"Pipeline error: {str(e)}",
         )
+
 
 
 async def process_pdf_docling_full(
@@ -178,7 +192,7 @@ async def process_pdf_docling_full(
 
         if pattern:
             print(f"[Pipeline] Step 3: Pattern detected → {pattern.name}")
-            result = _extract_with_pattern(pattern, pages, save_base_name)
+            result = await _extract_with_pattern(pattern, pages, save_base_name)
         else:
             print(f"[Pipeline] Step 3: No pattern matched → LLM fallback ({model})")
             result = await _extract_with_llm(
@@ -235,10 +249,10 @@ async def process_pdf_docling_full(
 # Pattern-based extraction
 # ──────────────────────────────────────────────
 
-def _extract_with_pattern(pattern, pages, save_base_name):
-    """Use a matched pattern to extract data directly (no LLM)."""
+async def _extract_with_pattern(pattern, pages, save_base_name):
+    """Use a matched pattern to extract data (supports async patterns)."""
     pages_md_only = [md for _, md in pages]
-    result = pattern.extract(pages_md_only)
+    result = await pattern.extract_async(pages_md_only)
 
     # Save flattened markdown files for inspection
     if save_base_name and result.get("flattened_pages"):

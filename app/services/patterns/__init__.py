@@ -9,6 +9,7 @@ from typing import List, Optional
 
 from app.services.patterns.base import BasePattern
 from app.services.patterns.pattern1 import Pattern1
+from app.services.patterns.pattern3 import Pattern3
 
 
 # ──────────────────────────────────────────────
@@ -17,9 +18,9 @@ from app.services.patterns.pattern1 import Pattern1
 
 REGISTERED_PATTERNS: List[BasePattern] = [
     Pattern1(),
+    Pattern3(),
     # Add new patterns here:
     # Pattern2(),
-    # Pattern3(),
 ]
 
 # Quick lookup by name

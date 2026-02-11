@@ -19,7 +19,7 @@ class Settings(BaseSettings):
     
     # Processing settings
     request_timeout: int = 600  # 10 minutes for large models via remote server
-    pdf_dpi: int = 400  # High resolution for accurate VLM OCR
+    pdf_dpi: int = 600  # High resolution for accurate VLM OCR
     max_pages_per_request: int = 10  # Limit pages to prevent OOM
     
     # Paths

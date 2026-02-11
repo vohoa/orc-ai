@@ -16,10 +16,14 @@ class BasePattern(ABC):
     - name/description for identification
     - can_handle() to detect if a PDF matches this pattern
     - extract() to process markdown pages into structured JSON
+
+    Patterns with needs_raw_pdf=True bypass Docling and handle
+    their own OCR pipeline (e.g., VLM-based OCR).
     """
 
     name: str = "base"
     description: str = "Base pattern"
+    needs_raw_pdf: bool = False  # If True, pattern handles its own OCR
 
     @abstractmethod
     def can_handle(self, pages_markdown: List[str]) -> bool:
@@ -40,16 +44,37 @@ class BasePattern(ABC):
         pages_markdown: List[str],
     ) -> Dict[str, Any]:
         """
-        Extract structured data from markdown pages.
+        Extract structured data from markdown pages (sync).
 
         Args:
             pages_markdown: List of raw markdown strings, one per page
 
         Returns:
-            Dict with:
-              - supplier: str or None
-              - items: list of extracted items
-              - page_results: list of per-page result dicts
-              - flattened_pages: list of (page_no, flattened_md) for saving
+            Dict with supplier, items, page_results, flattened_pages
         """
         ...
+
+    async def extract_async(
+        self,
+        pages_markdown: List[str],
+    ) -> Dict[str, Any]:
+        """
+        Extract structured data (async version).
+        Override for patterns that need async (e.g., LLM calls).
+        Default: delegates to sync extract().
+        """
+        return self.extract(pages_markdown)
+
+    async def extract_from_pdf_async(
+        self,
+        pdf_bytes: bytes,
+    ) -> Dict[str, Any]:
+        """
+        Extract data directly from PDF bytes (for needs_raw_pdf patterns).
+        Override this if the pattern handles its own OCR pipeline.
+        Default: raises NotImplementedError.
+        """
+        raise NotImplementedError(
+            f"Pattern {self.name} has needs_raw_pdf=True but "
+            "does not implement extract_from_pdf_async()"
+        )
