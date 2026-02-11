@@ -111,6 +111,9 @@ async def process_pdf_with_pattern(
             return ProcessingResponse(
                 status=ProcessingStatus.ERROR,
                 error=f"No data extracted with {pattern_name}",
+                data={
+                    "page_results": result.get("page_results", []),
+                },
             )
 
     except Exception as e:

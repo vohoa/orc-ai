@@ -1,124 +1,85 @@
 """
-OCR AI - Pattern 3: VLM-powered Fuel Price Extraction
+OCR AI - Pattern 3: PaddleOCR PP-StructureV3 + LLM Extraction
 
-Uses qwen3-vl (Vision Language Model) to OCR page images into clean
-markdown, then extracts structured data via LLM text processing.
+Pipeline: PDF → PP-StructureV3 (layout+table OCR) → Clean Markdown → qwen2.5:7b → JSON
 
-Pipeline: PDF → Images → VLM OCR → Clean Markdown → LLM Extract → JSON
+PP-StructureV3 handles:
+- Layout analysis (text, tables, figures)
+- Table structure recognition with cell-level accuracy
+- OCR text extraction (CJK support)
+- Output: clean Markdown with properly formatted tables
 
-This pattern bypasses Docling entirely — it handles the full pipeline
-from raw PDF bytes to structured JSON output.
+Then qwen2.5:7b extracts structured JSON from the clean markdown.
 """
 
 import re
-import base64
+import json
 from typing import List, Dict, Any, Optional
 
 from app.services.patterns.base import BasePattern
 
 
 # ──────────────────────────────────────────────
-# VLM OCR Prompt — converts page image to markdown
+# LLM Extraction Prompt — markdown → JSON
 # ──────────────────────────────────────────────
 
-VLM_OCR_PROMPT = """あなたはOCRシステムです。この画像は日本語の燃料価格表（御見積書）です。
-画像の内容をMarkdown形式で正確に書き起こしてください。
+LLM_EXTRACTION_PROMPT = """あなたはデータ抽出システムです。以下のMarkdownから燃料価格データをJSON形式で抽出してください。
 
-## 重要な指示:
-
-### テーブル構造:
-- 必ずMarkdownテーブル形式で出力（| 列1 | 列2 | ... |）
-- ヘッダー行とセパレーター行（|---|---|）を含めてください
-- セルが空の場合も | | で区切りを維持してください
-
-### 価格データ:
-- 燃料価格は通常 70〜120 円/リットル の範囲です
-- 小数点を含む数値（例：88.4, 87.9）を正確に読み取ってください
-- 価格が0.1や1.5のような極端に小さい値になることはありません
-
-### 品名（列ヘッダーまたは行）:
-- HG = ハイオク（Hi-Octane）
-- RG = レギュラー（Regular）
-- KR = 灯油（Kerosene）
-- GO = 軽油（Gas Oil）
-- A重油 = Ａ重油（Heavy Oil A）
-- LSA = ＬＳＡ（Low Sulfur A）
-
-### 出荷地と期間:
-- 出荷地名（例：AA出荷地、BB出荷地、CC出荷地）を正確に記載
-- 日付期間（例：5/1~2, 5/3~7, 5/5~9）を正確に記載
-- 年（例：2025年5月）を含めてください
-
-### テーブル外テキスト:
-- 会社名、FAX番号、タイトル（御見積書）、備考なども含めてください
-
-Markdownのみ出力してください。説明は不要です。
-
-Markdown:"""
-
-# ──────────────────────────────────────────────
-# LLM Extraction Prompt — extracts JSON from clean markdown
-# ──────────────────────────────────────────────
-
-LLM_EXTRACTION_PROMPT = """You are a data extraction system. Below is the Markdown representation of ONE PAGE from a Japanese fuel price PDF document.
-
-DOCUMENT PAGE (Markdown format):
+DOCUMENT:
 {markdown}
 
-TASK: Extract ALL fuel price data from this page into structured JSON.
-
-OUTPUT FORMAT (JSON only, no explanation):
+出力形式（JSONのみ、説明不要）:
 {{
-  "supplier": "supplier/sender company name or null if not found",
-  "year": 2025,
+  "supplier": "会社名 or null",
   "items": [
     {{
-      "location": "出荷地 name",
-      "product_name": "full product name in Japanese",
+      "location": "出荷地名",
+      "product_name": "品名（日本語フルネーム）",
       "period_from": "YYYY-MM-DD",
       "period_to": "YYYY-MM-DD",
-      "unit_price": 123.4
+      "unit_price": 数値
     }}
   ]
 }}
 
-RULES:
-- Extract the supplier name (会社名, 商事, 株式会社) if visible
-- Detect the year from text (e.g., "2025年5月")
-- Products may appear as column headers (HG, RG, KR, GO, A重油, LSA) or row values
-- Convert abbreviations to full Japanese names:
-  HG → ハイオク, RG → レギュラー, KR → 灯油, GO → 軽油, A重油 → Ａ重油, LSA → ＬＳＡ
-- Date ranges: "5/1~2" → period_from=2025-05-01, period_to=2025-05-02
-- Each unique combination of (location × product × period) = ONE item
-- Fuel prices are typically 70~120 yen/liter. If you see prices like 0.1 or 1.5, those are likely OCR errors
-- "unit_price" must be a number (float), not string
-- If no data found, return: {{"supplier": null, "year": 2025, "items": []}}
-- Return ONLY valid JSON, no explanation
+抽出ルール:
+1. 会社名（supplier）: 商事、株式会社を含む名前を探す
+2. 出荷地名: "AA出荷地"、"BB出荷地"、"CC出荷地" などそのまま記載
+3. 列の略称を日本語フルネームに変換:
+   - HG → ハイオク
+   - RG → レギュラー
+   - KR → 灯油
+   - GO → 軽油
+   - A重油 → Ａ重油
+   - LSA → ＬＳＡ
+4. 期間の解析:
+   - 文書内の年を使用（例: 2025年5月 → year=2025, month=5）
+   - "01~02" → period_from="2025-05-01", period_to="2025-05-02"
+   - "03~07" → period_from="2025-05-03", period_to="2025-05-07"
+5. 各（出荷地 × 品名 × 期間）の組み合わせごとに1つのitemを作る
+6. unit_priceは数値型（float）。通常80〜120の範囲
+7. 空セルの出荷地は直前の出荷地と同じ
+8. データが見つからない場合: {{"supplier": null, "items": []}}
 
-JSON output:"""
+JSON:"""
 
 
 class Pattern3(BasePattern):
     """
-    Pattern 3: VLM-powered fuel price extraction.
+    Pattern 3: PaddleOCR PP-StructureV3 + LLM extraction.
 
-    Uses deepseek-ocr (or qwen3-vl) for high-quality OCR of page images,
-    then uses text LLM to extract structured JSON data.
-    Bypasses Docling entirely.
+    PDF → PP-StructureV3 → Clean Markdown → qwen2.5:7b → JSON
+    Fast, accurate, works on CPU. No VLM needed.
     """
 
     name = "pattern3"
-    description = "VLM OCR + LLM extraction (handles any fuel price PDF)"
-
-    # This pattern handles its own OCR — needs raw PDF bytes
+    description = "PaddleOCR PP-StructureV3 + LLM extraction"
     needs_raw_pdf = True
 
     def can_handle(self, pages_markdown: List[str]) -> bool:
-        """Always returns False — this pattern is used explicitly via route."""
         return False
 
     def extract(self, pages_markdown: List[str]) -> Dict[str, Any]:
-        """Not used — see extract_from_pdf_async."""
         return {"supplier": None, "items": [], "page_results": [], "flattened_pages": []}
 
     async def extract_from_pdf_async(
@@ -126,68 +87,47 @@ class Pattern3(BasePattern):
         pdf_bytes: bytes,
     ) -> Dict[str, Any]:
         """
-        Full pipeline: PDF → Images → VLM OCR → LLM Extract → JSON.
+        PaddleOCR pipeline: PDF → PP-StructureV3 → Markdown → LLM → JSON
         """
-        from app.utils.pdf_handler import pdf_to_images
-        from app.services.ollama_client import ollama_client
-        from app.services.docling_vlm_service import sanitize_extracted_data
-        from app.config import settings
-
-        model_vlm = settings.model_deepseek_ocr   # deepseek-ocr:3b (OCR specialist)
-        model_text = settings.model_text           # qwen2.5:3b for extraction
-
-
-        # Step 1: PDF → page images
-        print(f"[Pattern3] Step 1: Converting PDF to images (DPI={settings.pdf_dpi})...")
-        page_images = pdf_to_images(pdf_bytes)
-        print(f"[Pattern3] Got {len(page_images)} page images")
+        model_text = "qwen2.5:7b"
 
         merged_supplier = None
         merged_items = []
         page_results = []
         flattened_pages = []
 
-        for page_idx, (img_bytes, img_base64) in enumerate(page_images):
-            page_no = page_idx + 1
+        # === Step 1: PaddleOCR PP-StructureV3 ===
+        try:
+            from app.services.paddle_ocr_service import process_pdf_with_paddle
+            pages_markdown = process_pdf_with_paddle(pdf_bytes)
+        except Exception as e:
+            print(f"[Pattern3] PaddleOCR failed: {e}")
+            return {
+                "supplier": None, "items": [],
+                "page_results": [{"page": 1, "success": False, "items_count": 0,
+                                  "error": f"PaddleOCR failed: {str(e)}",
+                                  "method": "paddleocr", "pattern": self.name}],
+                "flattened_pages": [],
+            }
 
-            # Step 2: VLM OCR — image → clean markdown
-            print(f"[Pattern3] Page {page_no}: VLM OCR with {model_vlm}...")
-            try:
-                clean_md = await ollama_client.generate_with_image(
-                    model=model_vlm,
-                    prompt=VLM_OCR_PROMPT,
-                    image_base64=img_base64,
-                )
-            except Exception as e:
-                print(f"[Pattern3] Page {page_no}: VLM OCR failed: {e}")
-                page_results.append({
-                    "page": page_no,
-                    "success": False,
-                    "items_count": 0,
-                    "method": f"vlm:{model_vlm}",
-                    "pattern": self.name,
-                    "error": f"VLM OCR failed: {str(e)}",
-                })
-                continue
+        if not pages_markdown:
+            return {
+                "supplier": None, "items": [],
+                "page_results": [{"page": 1, "success": False, "items_count": 0,
+                                  "error": "PaddleOCR returned no pages",
+                                  "method": "paddleocr", "pattern": self.name}],
+                "flattened_pages": [],
+            }
 
-            if not clean_md:
-                print(f"[Pattern3] Page {page_no}: VLM returned empty")
-                page_results.append({
-                    "page": page_no,
-                    "success": False,
-                    "items_count": 0,
-                    "method": f"vlm:{model_vlm}",
-                    "pattern": self.name,
-                    "error": "Empty VLM response",
-                })
-                continue
+        # === Step 2: LLM Extraction per page ===
+        from app.services.ollama_client import ollama_client
+        from app.services.docling_vlm_service import sanitize_extracted_data
 
-            print(f"[Pattern3] Page {page_no}: VLM OCR done, {len(clean_md)} chars")
-            flattened_pages.append((page_no, clean_md))
+        for page_no, page_md in pages_markdown:
+            flattened_pages.append((page_no, page_md))
+            print(f"[Pattern3] Page {page_no}: Extracting with {model_text}...")
 
-            # Step 3: LLM Extract — markdown → JSON
-            print(f"[Pattern3] Page {page_no}: Extracting data with {model_text}...")
-            prompt = LLM_EXTRACTION_PROMPT.format(markdown=clean_md)
+            prompt = LLM_EXTRACTION_PROMPT.format(markdown=page_md)
 
             try:
                 response = await ollama_client.generate_text(
@@ -197,56 +137,48 @@ class Pattern3(BasePattern):
             except Exception as e:
                 print(f"[Pattern3] Page {page_no}: LLM extraction failed: {e}")
                 page_results.append({
-                    "page": page_no,
-                    "success": False,
-                    "items_count": 0,
-                    "method": f"llm:{model_text}",
+                    "page": page_no, "success": False, "items_count": 0,
+                    "method": f"paddleocr+llm:{model_text}",
                     "pattern": self.name,
-                    "error": f"LLM extraction failed: {str(e)}",
+                    "error": f"LLM failed: {str(e)}",
                 })
                 continue
 
             if not response:
                 page_results.append({
-                    "page": page_no,
-                    "success": False,
-                    "items_count": 0,
-                    "method": f"llm:{model_text}",
+                    "page": page_no, "success": False, "items_count": 0,
+                    "method": f"paddleocr+llm:{model_text}",
                     "pattern": self.name,
                     "error": "Empty LLM response",
                 })
                 continue
 
-            # Parse JSON
+            # Parse JSON from LLM response
             json_data = _extract_json_from_response(response)
             if not json_data:
                 page_results.append({
-                    "page": page_no,
-                    "success": False,
-                    "items_count": 0,
-                    "method": f"llm:{model_text}",
+                    "page": page_no, "success": False, "items_count": 0,
+                    "method": f"paddleocr+llm:{model_text}",
                     "pattern": self.name,
                     "error": "No valid JSON in LLM response",
-                    "raw_response": response[:300],
+                    "raw_response": response[:500],
                 })
                 continue
 
             # Sanitize
+            raw_count = len(json_data.get("items", []))
             json_data = sanitize_extracted_data(json_data)
 
-            # Merge
             if not merged_supplier and json_data.get("supplier"):
                 merged_supplier = json_data["supplier"]
 
             items = json_data.get("items", [])
             merged_items.extend(items)
-            print(f"[Pattern3] Page {page_no}: extracted {len(items)} items")
+            print(f"[Pattern3] Page {page_no}: {len(items)} items (raw: {raw_count})")
 
             page_results.append({
-                "page": page_no,
-                "success": True,
-                "items_count": len(items),
-                "method": f"vlm:{model_vlm}+llm:{model_text}",
+                "page": page_no, "success": True, "items_count": len(items),
+                "method": f"paddleocr+llm:{model_text}",
                 "pattern": self.name,
             })
 
@@ -258,10 +190,12 @@ class Pattern3(BasePattern):
         }
 
 
+# ──────────────────────────────────────────────
+# Helpers
+# ──────────────────────────────────────────────
+
 def _extract_json_from_response(response: str) -> Optional[dict]:
     """Extract JSON object from LLM response text."""
-    import json
-
     # Try direct parse
     try:
         return json.loads(response.strip())

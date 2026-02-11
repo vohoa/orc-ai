@@ -14,12 +14,13 @@ class Settings(BaseSettings):
     
     # Model names
     model_qwen: str = "qwen3-vl:latest"  # Qwen3-VL for table/OCR extraction
+    model_qwen_vl: str = "qwen2.5vl:7b"  # Qwen2.5-VL 7B for high-quality OCR
     model_deepseek_ocr: str = "deepseek-ocr:3b"  # DeepSeek-OCR for text extraction
     model_text: str = "qwen2.5:3b"  # Text-only model for normalization qwen2.5:3b
     
     # Processing settings
-    request_timeout: int = 600  # 10 minutes for large models via remote server
-    pdf_dpi: int = 600  # High resolution for accurate VLM OCR
+    request_timeout: int = 1800  # 30 minutes for VLM direct at high DPI
+    pdf_dpi: int = 400  # Balanced DPI for VLM OCR
     max_pages_per_request: int = 10  # Limit pages to prevent OOM
     
     # Paths
