@@ -84,15 +84,33 @@ async def process_pdf_with_pattern(
 
         # Validate & return
         total_time = time.time() - start_time
+        # Convert tables format to items format for backward compatibility
+        items = []
+        if "tables" in result:
+            for table in result.get("tables", []):
+                for row in table.get("rows", []):
+                    for header, price in row.get("values", {}).items():
+                        items.append({
+                            "location": row.get("location"),
+                            "product_name": header,
+                            "period_from": f"{result.get('document_date', '2025-05-01')[:8]}{str(row.get('day_from', 1)).zfill(2)}",
+                            "period_to": f"{result.get('document_date', '2025-05-01')[:8]}{str(row.get('day_to', 1)).zfill(2)}",
+                            "unit_price": price
+                        })
+        else:
+            items = result.get("items", [])
+        
         merged_data = {
-            "supplier": result["supplier"],
-            "items": result["items"],
+            "supplier": result.get("supplier"),
+            "items": items,
         }
+        if "tables" in result:
+            merged_data["tables"] = result["tables"]
         validation = validate_extracted_json(merged_data)
 
-        print(f"[Pipeline:{pattern_name}] Done in {total_time:.2f}s — {len(result['items'])} items")
+        print(f"[Pipeline:{pattern_name}] Done in {total_time:.2f}s — {len(items)} items")
 
-        if result["items"] or result["supplier"]:
+        if items or result.get("supplier"):
             return ProcessingResponse(
                 status=ProcessingStatus.SUCCESS,
                 data={
