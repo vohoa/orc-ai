@@ -13,6 +13,7 @@ from app.services.patterns.pattern2 import Pattern2
 from app.services.patterns.pattern3 import Pattern3
 from app.services.patterns.pattern4 import Pattern4
 from app.services.patterns.pattern5 import Pattern5
+from app.services.patterns.pattern6 import Pattern6
 
 
 # ──────────────────────────────────────────────
@@ -25,6 +26,7 @@ REGISTERED_PATTERNS: List[BasePattern] = [
     Pattern3(),
     Pattern4(),
     Pattern5(),
+    Pattern6(),
 ]
 
 # Quick lookup by name
