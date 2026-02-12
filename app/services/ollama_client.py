@@ -62,7 +62,8 @@ class OllamaClient:
         prompt: str,
         image_base64: str,
         stream: bool = True,
-        format: Optional[Dict[str, Any]] = None
+        format: Optional[Dict[str, Any]] = None,
+        options: Optional[Dict[str, Any]] = None
     ) -> Optional[str]:
         """
         Generate response from model with image input
@@ -89,6 +90,10 @@ class OllamaClient:
             # Add format for structured outputs if provided
             if format is not None:
                 payload["format"] = format
+
+            # Add options (e.g., num_predict) if provided
+            if options is not None:
+                payload["options"] = options
 
             # Use verify=False to handle ngrok SSL issues
             async with httpx.AsyncClient(
