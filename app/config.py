@@ -14,7 +14,7 @@ class Settings(BaseSettings):
     
     # Model names
     model_qwen: str = "qwen3-vl:latest"  # Qwen3-VL for table/OCR extraction
-    model_qwen_vl: str = "qwen2.5vl:32b"  # Qwen2.5-VL 32B for high-quality OCR
+    model_qwen_vl: str = "qwen2.5vl:7b"  # Qwen2.5-VL 32B for high-quality OCR
     model_deepseek_ocr: str = "deepseek-ocr:3b"  # DeepSeek-OCR for text extraction
     model_text: str = "qwen2.5:3b"  # Text-only model for normalization qwen2.5:3b
     

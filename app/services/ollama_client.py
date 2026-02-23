@@ -123,7 +123,15 @@ class OllamaClient:
                                         continue
                             return full_response if full_response else None
                         else:
+                            error_body = ""
+                            try:
+                                await response.aread()
+                                error_body = response.text[:500]
+                            except Exception:
+                                pass
                             print(f"[OllamaClient] Non-200 response: {response.status_code}")
+                            if error_body:
+                                print(f"[OllamaClient] Error detail: {error_body}")
                             return None
                 else:
                     # Non-streaming mode
