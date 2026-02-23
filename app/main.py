@@ -5,6 +5,7 @@ from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
 from app.api.routes import router
+from app.api.vlm_routes import vlm_router
 from app.config import settings
 
 app = FastAPI(
@@ -24,6 +25,7 @@ app.add_middleware(
 
 # Include API routes
 app.include_router(router, prefix="/api/v1")
+app.include_router(vlm_router, prefix="/api/v1/vlm")
 
 
 @app.get("/")

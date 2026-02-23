@@ -1,0 +1,55 @@
+"""
+OCR AI - VLM Pattern Registry
+
+Registry for VLM-only patterns (no PyMuPDF cross-check).
+Completely independent from app.services.patterns.
+"""
+
+from typing import Optional, List
+
+from app.services.vlm_patterns.base import BaseVLMPattern
+from app.services.vlm_patterns.generic import VLMGenericPattern
+
+
+# ──────────────────────────────────────────────
+# Register all VLM patterns here
+# ──────────────────────────────────────────────
+
+REGISTERED_VLM_PATTERNS: List[BaseVLMPattern] = [
+    VLMGenericPattern(),
+]
+
+# Quick lookup by name
+VLM_PATTERN_MAP = {p.name: p for p in REGISTERED_VLM_PATTERNS}
+
+# Default pattern
+DEFAULT_VLM_PATTERN = "generic"
+
+
+def get_vlm_pattern(name: str) -> Optional[BaseVLMPattern]:
+    """
+    Get a VLM pattern by name.
+
+    Args:
+        name: Pattern name (e.g., "generic")
+
+    Returns:
+        VLM pattern instance, or None if not found
+    """
+    return VLM_PATTERN_MAP.get(name)
+
+
+def list_vlm_patterns() -> List[dict]:
+    """
+    List all available VLM patterns with metadata.
+
+    Returns:
+        List of dicts with name, description
+    """
+    return [
+        {
+            "name": p.name,
+            "description": p.description,
+        }
+        for p in REGISTERED_VLM_PATTERNS
+    ]
