@@ -9,6 +9,7 @@ from typing import Optional, List
 
 from app.services.vlm_patterns.base import BaseVLMPattern
 from app.services.vlm_patterns.generic import VLMGenericPattern
+from app.services.vlm_patterns.pattern1 import VLMPattern1
 
 
 # ──────────────────────────────────────────────
@@ -17,6 +18,7 @@ from app.services.vlm_patterns.generic import VLMGenericPattern
 
 REGISTERED_VLM_PATTERNS: List[BaseVLMPattern] = [
     VLMGenericPattern(),
+    VLMPattern1(),
 ]
 
 # Quick lookup by name
