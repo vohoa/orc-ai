@@ -35,7 +35,7 @@ async def list_patterns():
     }
 
 
-@router.post("/process/docling/{pattern_name}")
+@router.post("/process/{pattern_name}")
 async def process_with_pattern(
     pattern_name: str,
     file: UploadFile = File(...),
