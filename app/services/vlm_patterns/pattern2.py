@@ -129,21 +129,41 @@ def _extract_json_from_response(response_text: str) -> Optional[Dict[str, Any]]:
 
 
 def _recover_truncated_json(text: str) -> Optional[Dict]:
-    """Try to recover truncated JSON by closing unclosed brackets."""
+    """Try to recover truncated JSON by closing unclosed brackets in correct order."""
     start = text.find("{")
     if start == -1:
         return None
 
     json_text = text[start:]
 
-    open_braces = json_text.count("{") - json_text.count("}")
-    open_brackets = json_text.count("[") - json_text.count("]")
+    # Build a stack of unclosed openers (respecting string boundaries)
+    stack = []
+    in_string = False
+    escape_next = False
 
-    if open_braces <= 0 and open_brackets <= 0:
-        return None
+    for ch in json_text:
+        if escape_next:
+            escape_next = False
+            continue
+        if ch == '\\' and in_string:
+            escape_next = True
+            continue
+        if ch == '"':
+            in_string = not in_string
+            continue
+        if in_string:
+            continue
+        if ch in ('{', '['):
+            stack.append(ch)
+        elif ch == '}' and stack and stack[-1] == '{':
+            stack.pop()
+        elif ch == ']' and stack and stack[-1] == '[':
+            stack.pop()
 
-    # Find last complete item — look for the last complete object
-    # Try to find last "}" that closes an item
+    if not stack:
+        return None  # balanced already, nothing to recover
+
+    # Find last valid content position
     last_valid = len(json_text)
     for i in range(len(json_text) - 1, -1, -1):
         ch = json_text[i]
@@ -153,10 +173,9 @@ def _recover_truncated_json(text: str) -> Optional[Dict]:
 
     truncated = json_text[:last_valid].rstrip().rstrip(",")
 
-    for _ in range(open_brackets):
-        truncated += "]"
-    for _ in range(open_braces):
-        truncated += "}"
+    # Close in reverse stack order (innermost first)
+    for opener in reversed(stack):
+        truncated += "}" if opener == "{" else "]"
 
     try:
         result = json.loads(truncated)
