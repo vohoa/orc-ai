@@ -123,19 +123,24 @@ def _extract_json_from_response(response_text: str) -> Dict[str, Any]:
 
 
 def _recover_truncated_json(text: str) -> Optional[Dict]:
-    """Try to recover truncated JSON by closing unclosed brackets in correct order."""
+    """
+    Recover truncated JSON by cutting back to the last complete item.
+
+    Strategy: find the last '}' that successfully closes an object,
+    trim to that point, then close any remaining open brackets.
+    """
     start = text.find("{")
     if start == -1:
         return None
 
     json_text = text[start:]
 
-    # Build a stack of unclosed openers (respecting string boundaries)
-    stack = []
+    # Find the position of every '}' that's NOT inside a string
+    closing_positions = []
     in_string = False
     escape_next = False
 
-    for ch in json_text:
+    for i, ch in enumerate(json_text):
         if escape_next:
             escape_next = False
             continue
@@ -147,36 +152,53 @@ def _recover_truncated_json(text: str) -> Optional[Dict]:
             continue
         if in_string:
             continue
-        if ch in ('{', '['):
-            stack.append(ch)
-        elif ch == '}' and stack and stack[-1] == '{':
-            stack.pop()
-        elif ch == ']' and stack and stack[-1] == '[':
-            stack.pop()
+        if ch == '}':
+            closing_positions.append(i)
 
-    if not stack:
-        return None  # balanced already, nothing to recover
-
-    # Find last valid content position
-    last_valid = len(json_text)
-    for i in range(len(json_text) - 1, -1, -1):
-        ch = json_text[i]
-        if ch in '",}]' or ch.isdigit():
-            last_valid = i + 1
-            break
-
-    truncated = json_text[:last_valid].rstrip().rstrip(",")
-
-    # Close in reverse stack order (innermost first)
-    for opener in reversed(stack):
-        truncated += "}" if opener == "{" else "]"
-
-    try:
-        result = json.loads(truncated)
-        print(f"[VLM/JSON] Recovered truncated JSON successfully")
-        return result
-    except json.JSONDecodeError:
+    if not closing_positions:
         return None
+
+    # Try from the last '}' backwards
+    for cut_pos in reversed(closing_positions):
+        candidate = json_text[:cut_pos + 1].rstrip()
+        if candidate.endswith(","):
+            candidate = candidate[:-1]
+
+        # Count remaining open brackets
+        stack = []
+        in_str = False
+        esc = False
+        for ch in candidate:
+            if esc:
+                esc = False
+                continue
+            if ch == '\\' and in_str:
+                esc = True
+                continue
+            if ch == '"':
+                in_str = not in_str
+                continue
+            if in_str:
+                continue
+            if ch in ('{', '['):
+                stack.append(ch)
+            elif ch == '}' and stack and stack[-1] == '{':
+                stack.pop()
+            elif ch == ']' and stack and stack[-1] == '[':
+                stack.pop()
+
+        closing = ""
+        for opener in reversed(stack):
+            closing += "}" if opener == "{" else "]"
+
+        try:
+            result = json.loads(candidate + closing)
+            print(f"[VLM/JSON] Recovered truncated JSON successfully")
+            return result
+        except json.JSONDecodeError:
+            continue
+
+    return None
 
 
 # ──────────────────────────────────────────────
