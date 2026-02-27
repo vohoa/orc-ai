@@ -11,6 +11,7 @@ from app.services.vlm_patterns.base import BaseVLMPattern
 from app.services.vlm_patterns.generic import VLMGenericPattern
 from app.services.vlm_patterns.pattern1 import VLMPattern1
 from app.services.vlm_patterns.pattern2 import VLMPattern2
+from app.services.vlm_patterns.pattern3 import VLMPattern3
 
 
 # ──────────────────────────────────────────────
@@ -21,6 +22,7 @@ REGISTERED_VLM_PATTERNS: List[BaseVLMPattern] = [
     VLMGenericPattern(),
     VLMPattern1(),
     VLMPattern2(),
+    VLMPattern3(),
 ]
 
 # Quick lookup by name
