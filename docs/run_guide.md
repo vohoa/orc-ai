@@ -96,6 +96,7 @@ curl -X POST "http://localhost:8000/api/v1/vlm/process/generic?save=false" \
 | `pattern2` | `items[{location, product_name, period_from, period_to, unit_price}]` | `vlm_patterns/pattern2.py` |
 | `pattern3` | `items[{location, product_name, period_from, period_to, unit_price}]` | `vlm_patterns/pattern3.py` |
 | `pattern4` | `items[{location, product_name, period_from, period_to, unit_price}]` | `vlm_patterns/pattern4.py` |
+| `pattern5` | `items[{location, product_name, period_from, period_to, unit_price}]` | `vlm_patterns/pattern5.py` |
 
 #### Generic Output (tables)
 ```json
