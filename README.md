@@ -4,10 +4,44 @@ Extract structured JSON from PDF documents using AI vision models running via Ol
 
 ## 🎯 Features
 
-- **Model 1**: Qwen2.5-VL-3B - Direct PDF → JSON extraction
-- **Model 2**: MiniCPM-V + Qwen2.5-VL - Two-step OCR → Markdown → JSON
-- Compare both models on the same input
+- **Hybrid Mode**: Text extraction + LLM (recommended)
+- **VLM Mode**: Vision Language Models for scanned PDFs
+- **OCR to Markdown**: Convert PDF pages to Markdown format
 - Support both local and remote Ollama (GPU server)
+
+---
+
+## 🤖 Required Models
+
+| Model | Size | Purpose | Command |
+|-------|------|---------|---------|
+| `qwen3-vl:latest` | ~5GB | Vision Language Model (VLM) | `ollama pull qwen3-vl:latest` |
+| `qwen2.5:3b` | ~2GB | Text LLM for structuring | `ollama pull qwen2.5:3b` |
+| `deepseek-ocr:3b` | ~2GB | OCR to Markdown | `ollama pull deepseek-ocr:3b` |
+
+### Pull All Models
+
+```bash
+# On your Ollama server (GPU recommended)
+ollama pull qwen3-vl:latest
+ollama pull qwen2.5:3b
+ollama pull deepseek-ocr:3b
+
+# Verify models
+ollama list
+```
+
+### Using Docker (GPU Server)
+
+```bash
+# Pull models via Docker
+docker exec -it ollama-gpu ollama pull qwen3-vl:latest
+docker exec -it ollama-gpu ollama pull qwen2.5:3b
+docker exec -it ollama-gpu ollama pull deepseek-ocr:3b
+
+# Verify
+docker exec -it ollama-gpu ollama list
+```
 
 ---
 
@@ -18,17 +52,18 @@ Extract structured JSON from PDF documents using AI vision models running via Ol
 #### Step 1: Setup GPU Server
 
 ```bash
-# Copy docker-compose.gpu-server.yml lên server
+# Copy docker-compose.gpu-server.yml to server
 scp docker-compose.gpu-server.yml user@192.168.1.100:~/ollama/
 
-# SSH vào server và chạy
+# SSH to server and run
 ssh user@192.168.1.100
 cd ~/ollama
 docker compose -f docker-compose.gpu-server.yml up -d
 
-# Pull models (trên GPU server)
-docker exec -it ollama-gpu ollama pull qwen2.5vl:3b
-docker exec -it ollama-gpu ollama pull minicpm-v
+# Pull models (on GPU server)
+docker exec -it ollama-gpu ollama pull qwen3-vl:latest
+docker exec -it ollama-gpu ollama pull qwen2.5:3b
+docker exec -it ollama-gpu ollama pull deepseek-ocr:3b
 
 # Verify
 docker exec -it ollama-gpu ollama list
@@ -37,11 +72,11 @@ docker exec -it ollama-gpu ollama list
 #### Step 2: Setup Local App Service
 
 ```bash
-# Tạo file .env với IP của GPU server
+# Create .env file with GPU server IP
 echo "OLLAMA_HOST=http://192.168.1.100:11434" > .env
 
 # Start app service
-docker compose up -d app-service
+docker compose up -d
 
 # Test
 curl http://localhost:8000/api/v1/health
@@ -49,17 +84,19 @@ curl http://localhost:8000/api/v1/health
 
 ---
 
-### Option B: Local Ollama (CPU Mode - Chậm)
+### Option B: Local Ollama (CPU Mode - Slow)
 
-> ⚠️ **Cảnh báo**: Vision models rất chậm trên CPU (>5 phút/page)
+> ⚠️ **Warning**: Vision models are very slow on CPU (>5 min/page)
 
 ```bash
-# Uncomment ollama service trong docker-compose.yml
-# Sau đó:
+# Uncomment ollama service in docker-compose.yml
+# Then:
 docker compose up -d
 
 # Install models
-./scripts/setup-models.sh
+ollama pull qwen3-vl:latest
+ollama pull qwen2.5:3b
+ollama pull deepseek-ocr:3b
 
 # Test
 curl http://localhost:8000/api/v1/health
@@ -69,24 +106,92 @@ curl http://localhost:8000/api/v1/health
 
 ## 📡 API Endpoints
 
+### Health & Status
+
 | Endpoint | Method | Description |
 |----------|--------|-------------|
 | `/api/v1/health` | GET | Health check |
 | `/api/v1/models/status` | GET | Check model availability |
-| `/api/v1/process/model1` | POST | Process PDF with Qwen2.5-VL |
-| `/api/v1/process/model2` | POST | Process PDF with MiniCPM-V + Qwen |
-| `/api/v1/compare?save=true` | POST | Compare both models & save report |
 
-### Example Usage
+### PDF Processing
+
+| Endpoint | Method | Model | Description |
+|----------|--------|-------|-------------|
+| `/api/v1/process/hybrid` | POST | `qwen2.5:3b` / `qwen3-vl` | **Recommended** - Text extraction with LLM fallback to VLM |
+| `/api/v1/process/model1` | POST | `qwen3-vl` | Direct VLM extraction to JSON |
+| `/api/v1/process/model2` | POST | `deepseek-ocr` + `qwen3-vl` | Two-step OCR → JSON |
+
+### OCR to Markdown
+
+| Endpoint | Method | Model | Description |
+|----------|--------|-------|-------------|
+| `/api/v1/process/ocr-markdown` | POST | `deepseek-ocr:3b` | Convert PDF to Markdown (fast, lightweight) |
+| `/api/v1/process/qwen-markdown` | POST | `qwen3-vl:latest` | Convert PDF to Markdown (more accurate) |
+
+### Other
+
+| Endpoint | Method | Description |
+|----------|--------|-------------|
+| `/api/v1/normalize` | POST | Normalize raw extraction result |
+| `/api/v1/compare` | POST | Compare Model 1 vs Model 2 |
+
+---
+
+## 📝 Example Usage
+
+### Hybrid Processing (Recommended)
 
 ```bash
-# Process PDF with Model 1
-curl -X POST http://localhost:8000/api/v1/process/model1 \
-  -F "file=@samples/input/sample.pdf"
+# Extract structured JSON from PDF
+curl -X POST "http://localhost:8000/api/v1/process/hybrid" \
+  -F "file=@document.pdf"
+```
 
-# Compare both models and save report
-curl -X POST "http://localhost:8000/api/v1/compare?save=true" \
-  -F "file=@samples/input/sample.pdf"
+**Response:**
+```json
+{
+  "success": true,
+  "data": {
+    "supplier": "株式会社AAA名古屋支店",
+    "items": [
+      {
+        "location": "DEF2号地",
+        "product_name": "ハイオク",
+        "period_from": "2025-05-01",
+        "period_to": "2025-05-02",
+        "unit_price": 145.1
+      }
+    ]
+  },
+  "extraction_method": "text_llm"
+}
+```
+
+### OCR to Markdown
+
+```bash
+# Using DeepSeek-OCR (fast)
+curl -X POST "http://localhost:8000/api/v1/process/ocr-markdown" \
+  -F "file=@document.pdf"
+
+# Using Qwen3-VL (more accurate)
+curl -X POST "http://localhost:8000/api/v1/process/qwen-markdown" \
+  -F "file=@document.pdf"
+```
+
+**Response:**
+```json
+{
+  "success": true,
+  "total_pages": 2,
+  "pages": [
+    {
+      "page": 1,
+      "markdown": "# Document Title\n\n| Column1 | Column2 |..."
+    }
+  ],
+  "saved_file": "/app/reports/document_ocr_20260204_120000.md"
+}
 ```
 
 ---
@@ -99,13 +204,15 @@ curl -X POST "http://localhost:8000/api/v1/compare?save=true" \
 |----------|---------|-------------|
 | `OLLAMA_HOST` | `http://localhost:11434` | Ollama API URL |
 
-### Files
+### Model Configuration (app/config.py)
 
-| File | Description |
-|------|-------------|
-| `docker-compose.yml` | Local app service |
-| `docker-compose.gpu-server.yml` | GPU server (Ollama + GPU) |
-| `.env` | Environment variables |
+| Setting | Default | Description |
+|---------|---------|-------------|
+| `model_qwen` | `qwen3-vl:latest` | Vision Language Model |
+| `model_text` | `qwen2.5:3b` | Text-only LLM |
+| `model_deepseek_ocr` | `deepseek-ocr:3b` | OCR Model |
+| `pdf_dpi` | `150` | PDF to image resolution |
+| `request_timeout` | `600` | API timeout (seconds) |
 
 ---
 
@@ -121,20 +228,17 @@ OCR_AI/
 │   │   └── schemas.py       # Request/Response models
 │   ├── services/
 │   │   ├── ollama_client.py # Ollama API wrapper
+│   │   ├── hybrid_service.py # Hybrid extraction
 │   │   ├── model1_service.py
 │   │   ├── model2_service.py
-│   │   ├── comparison_service.py
-│   │   └── report_service.py
+│   │   └── ...
 │   └── utils/
 │       ├── pdf_handler.py
 │       └── json_converter.py
-├── scripts/
-│   ├── setup-models.sh
-│   └── health-check.sh
 ├── samples/
 ├── reports/
 ├── docker-compose.yml
-├── docker-compose.gpu-server.yml  # ← GPU server config
+├── docker-compose.gpu-server.yml
 ├── Dockerfile
 └── README.md
 ```
@@ -149,8 +253,12 @@ OCR_AI/
 docker logs ollama-gpu
 
 # Manually pull models
-docker exec -it ollama-gpu ollama pull qwen2.5vl:3b
-docker exec -it ollama-gpu ollama pull minicpm-v
+docker exec -it ollama-gpu ollama pull qwen3-vl:latest
+docker exec -it ollama-gpu ollama pull qwen2.5:3b
+docker exec -it ollama-gpu ollama pull deepseek-ocr:3b
+
+# List installed models
+docker exec -it ollama-gpu ollama list
 ```
 
 ### Connection refused
@@ -162,9 +270,12 @@ curl http://192.168.1.100:11434/api/tags
 sudo ufw allow 11434
 ```
 
+### SSL Error with ngrok
+If using ngrok tunnel and getting SSL errors, the app automatically handles SSL certificate issues.
+
 ### Slow processing
-- GPU mode: 5-15 giây/page ✅
-- CPU mode: >5 phút/page ❌ (không khuyến khích)
+- GPU mode: 5-15 seconds/page ✅
+- CPU mode: >5 minutes/page ❌ (not recommended)
 
 ---
 
@@ -179,8 +290,22 @@ sudo ufw allow 11434
 
 ## 📊 Model Comparison
 
-| Aspect | Model 1 (Qwen only) | Model 2 (OCR + Qwen) |
-|--------|---------------------|----------------------|
-| Speed | Faster (single model) | Slower (two models) |
-| Accuracy | Good for clear docs | Better for complex layouts |
-| VRAM | ~6-8 GB | ~12-16 GB (sequential) |
+| Model | Speed | Accuracy | VRAM | Best For |
+|-------|-------|----------|------|----------|
+| `qwen3-vl:latest` | Medium | High | ~6GB | Complex documents, tables |
+| `qwen2.5:3b` | Fast | Good | ~2GB | Text structuring |
+| `deepseek-ocr:3b` | Fast | Good | ~2GB | OCR to Markdown |
+
+---
+
+## 🔄 Hot Reload (Development)
+
+The Docker container supports hot-reload. When you modify code in `app/`, the server automatically restarts:
+
+```bash
+# Start with hot-reload enabled
+docker compose up -d
+
+# Edit code in app/ folder
+# Server will auto-reload
+```
